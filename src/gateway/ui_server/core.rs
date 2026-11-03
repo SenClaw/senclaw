@@ -1247,11 +1247,13 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .fallback(get(move |uri: axum::http::Uri| {
             spa_fallback(dist_dir.clone(), uri)
         }))
-        // Loopback-origin allowlist. The old `CorsLayer::permissive()` here
+        // Console-origin allowlist. The old `CorsLayer::permissive()` here
         // (ACAO `*`) let any web page the user visited read API responses off
         // the loopback daemon — /api/llm-config serves cleartext provider
         // keys. See auth::restrictive_cors.
-        .layer(super::auth::restrictive_cors())
+        .layer(super::auth::restrictive_cors(
+            state.api_auth.console_origins.clone(),
+        ))
         // Per-app access tokens: an app may only act on its own
         // /api/space/apps/<id>/… . Layered here rather than at the serve site
         // so the relay bridge — which reuses this router — is scoped too.

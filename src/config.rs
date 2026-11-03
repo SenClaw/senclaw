@@ -285,6 +285,12 @@ pub struct UiServerConfig {
     /// `Secure` on the session cookie. `None` = infer from
     /// `X-Forwarded-Proto`. `SENCLAW_AUTH_COOKIE_SECURE`.
     pub cookie_secure: Option<bool>,
+    /// Browser origins besides the daemon's own UI/gateway ports that count as
+    /// the console on this machine — a web-app dev server, e.g.
+    /// `http://localhost:5173`. `SENCLAW_UI_DEV_ORIGINS`, comma-separated,
+    /// exact origins on a loopback host; empty by default, because the dev
+    /// server's usual port is just as usual for an untrusted repo's.
+    pub dev_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -848,6 +854,7 @@ impl Config {
                     )),
                     _ => None,
                 },
+                dev_origins: env_csv("SENCLAW_UI_DEV_ORIGINS"),
             },
             mcp: McpConfig {
                 request_timeout_secs: env_int("SENCLAW_MCP_REQUEST_TIMEOUT_SECS", 300),

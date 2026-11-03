@@ -37,9 +37,34 @@ soát** — nếu để mở thì một client ẩn danh từ xa có thể tự 
 
 Miễn token của `auto` (và của peer loopback) chỉ áp cho request **gọi daemon
 bằng tên loopback** (`Host` là `localhost`, `127.x.x.x` hoặc `[::1]`, hoặc không
-có `Host`) **và không do trang web của site khác gửi** (không có `Origin`, hoặc
-`Origin` là loopback; `chrome-extension://` chỉ được trên `/browser*` — các
-kênh extension tự kiểm id và ghép cặp). Còn lại phải có token.
+có `Host`) **và không do trang web nào khác ngoài console gửi** (không có
+`Origin`, hoặc `Origin` là một origin của console — xem dưới;
+`chrome-extension://` chỉ được trên `/browser*` — các kênh extension tự kiểm id
+và ghép cặp). Còn lại phải có token.
+
+**Origin của console** (`auth::ConsoleOrigins`) — chỉ những trang này được
+quyền console mà không cần token, được CORS cho đọc, và được app-token gate
+coi là UI của daemon:
+
+| Origin | Khi nào |
+|---|---|
+| `http://127.0.0.1:<cổng UI>`, `http://localhost:<cổng UI>`, `http://[::1]:<cổng UI>` | luôn — trang do chính daemon serve (console, iframe Space App qua `/proxy`) |
+| như trên với `<cổng WS>` | luôn |
+| từng origin trong `SENCLAW_UI_DEV_ORIGINS` | chỉ khi dev đặt; phân tách bằng dấu phẩy, khớp **chính xác** (scheme + host + cổng), host phải là loopback — mục khác bị bỏ kèm cảnh báo trong log |
+
+Mọi cổng loopback khác **không** còn được tin: dev server chạy từ repo không tin
+cậy, hay trang mà một site ngoài redirect Browser pane tới, trước đây đọc được
+`/api/llm-config` (key provider) và lái WS gateway với quyền console. Danh sách
+dev mặc định rỗng vì cổng 5173 của Vite cũng là cổng của dev server lạ. Chạy
+web-app bằng `npm run dev` thì đặt cho daemon thử nghiệm:
+
+```bash
+SENCLAW_UI_DEV_ORIGINS=http://localhost:5173,http://127.0.0.1:5173 senclaw start
+```
+
+Chưa chặn: một tiến trình trên máy nghe ở `[::1]:<cổng UI>` trong khi daemon chỉ
+giữ `127.0.0.1` — `localhost` khi đó trỏ tới tiến trình đó trước, và trang của nó
+mang origin của console.
 
 - Chặn **DNS rebinding** và tên bí danh trỏ về 127.0.0.1 (`lvh.me`,
   `localhost.`, `[::ffff:127.0.0.1]`): trình duyệt gửi đúng tên đó trong
@@ -112,8 +137,9 @@ Hai endpoint mở (không cần token, chỉ trả boolean/login):
 
 - **CORS**: bỏ `CorsLayer::permissive()` (ACAO `*`) — trước đây *bất kỳ trang
   web nào* user đang mở cũng fetch được `http://127.0.0.1:18788/api/llm-config`
-  và đọc API key cleartext. Giờ chỉ origin loopback (Vite dev...) được phép
-  cross-origin; UI chính là same-origin nên không cần CORS.
+  và đọc API key cleartext. Giờ chỉ origin của console (cổng của chính daemon
+  và `SENCLAW_UI_DEV_ORIGINS`) được phép cross-origin; UI chính là same-origin
+  nên không cần CORS.
 - **WS gateway**: chặn ngay tại HTTP upgrade cho cả 3 route (`/`, `/browser`,
   `/browser-mcp`) — check `connect` in-band không đủ vì dispatcher vẫn chạy
   handler cho socket chưa auth.

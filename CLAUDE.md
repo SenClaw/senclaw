@@ -1449,7 +1449,7 @@ effect. The token itself is `SENCLAW_API_TOKEN`, else auto-generated
 `~/.senclaw/api_token` (0600), presented via `Authorization: Bearer`,
 `X-SenClaw-Token`, `?token=`, or the `senclaw_token` cookie minted by
 `POST /api/auth/login`. `/api/auth/status` and `/api/auth/login` are the only
-open API paths; CORS is loopback-origin-only (never reintroduce
+open API paths; CORS allows only the console's origins (never reintroduce
 `CorsLayer::permissive()` — it leaked `/api/llm-config` keys to any website).
 
 **Whether the token is demanded is `SENCLAW_AUTH_MODE`, a tri-state** — not a
@@ -1477,11 +1477,23 @@ Rules for Claude:
   `auto` — and it looks like it works. `tests/daemon_auth_guard.rs` pins the
   order.
 - **Local trust needs a local name and no foreign page** (`local_request`):
-  `Host` loopback (or absent) and `Origin` absent or loopback
+  `Host` loopback (or absent) and `Origin` absent or one of the console's
   (`chrome-extension://` only on `/browser*`). Without it DNS rebinding and
   aliases like `lvh.me` rode the exemption, and any web page — the agent's own
   browser included — could open the WS gateway (no CORS for WebSockets) and
   answer permission prompts. Native clients send no `Origin`.
+- **The console's origins are the daemon's own UI and WS ports, never "any
+  loopback port"** (`auth::ConsoleOrigins`, built in `run_daemon`): `http://`
+  + `127.0.0.1` / `localhost` / `[::1]` + one of those two ports, plus the exact
+  loopback origins in `SENCLAW_UI_DEV_ORIGINS` (empty by default; the web-app's
+  `npm run dev` needs `http://localhost:5173` there). Any loopback port used to
+  pass, so a dev server from an untrusted repo, or a page a remote site
+  redirected the Browser pane to, read `/api/llm-config` and drove the gateway.
+  One set feeds `local_request`, `restrictive_cors` and the app-token gate's
+  `looks_like_daemon_ui`; do not add a second origin check beside it. Do not put
+  5173 in the default list: it is Vite's default for every repo, trusted or not.
+  Not covered: a local process listening on `[::1]` at the UI port while the
+  daemon holds only `127.0.0.1` (`localhost` resolves to it first).
 - **An unrecognised `SENCLAW_AUTH_MODE` falls back to `auto`, never `off`.**
 - **`/api/auth/mode` is gated.** It is the switch that turns the gate off;
   putting it in `OPEN_API_PATHS` hands it to anonymous remote clients.

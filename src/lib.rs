@@ -2504,6 +2504,14 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
             token_path: Some(senclaw_dir.join("api_token")),
             cookie_secure: cfg.ui_server.cookie_secure,
             db: Some(Arc::clone(&db)),
+            // Pages that may act as the console: the daemon's own two ports,
+            // and the dev servers the developer named — never any loopback
+            // port (a dev server from an untrusted repo, or wherever a remote
+            // page redirects the Browser pane).
+            console_origins: gateway::ui_server::auth::ConsoleOrigins::new(
+                &[cfg.ui_server.port, cfg.ws_port],
+                &cfg.ui_server.dev_origins,
+            ),
         };
         let (mode, _) = auth.effective_mode();
         if auth.required() {
