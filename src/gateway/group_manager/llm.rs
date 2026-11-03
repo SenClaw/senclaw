@@ -158,16 +158,16 @@ pub fn get_code_autonomy(config_path: &Path) -> crate::zen_core::Autonomy {
 }
 
 /// Whether a chat designs before it codes (`crate::specs`). Absent or
-/// unreadable means `required`: a Code session or project chat writes and gets
-/// a spec approved before its first change, and `/spec skip` waives it for a
-/// small fix. `on` gates only folders that already have a spec; `off` turns the
-/// flow off.
+/// unreadable means `on`: nothing is held until the person starts a spec
+/// (`/brainstorm`, `/cook`), and then only that folder. `required` makes a Code
+/// session or project chat get a spec approved before its first change (`/spec
+/// skip` waives it for a small fix); `off` turns the flow off.
 pub fn get_spec_flow(config_path: &Path) -> crate::specs::SpecFlow {
     load_global_config(config_path)
         .spec_flow
         .as_deref()
         .and_then(crate::specs::SpecFlow::parse)
-        .unwrap_or(crate::specs::SpecFlow::Required)
+        .unwrap_or(crate::specs::SpecFlow::On)
 }
 
 pub fn save_spec_flow(config_path: &Path, flow: crate::specs::SpecFlow) -> Result<()> {

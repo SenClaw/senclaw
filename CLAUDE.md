@@ -1693,7 +1693,8 @@ Rules for Claude:
 
 `/brainstorm` → `/draft` → `/review` → `/approve`, after Google's Elephant-Goldfish Model: the chat's agent writes the spec into the repo
 (`docs/designs/*.md`), four reviewers that never saw the conversation read it (Cảnh, Kiểm, Hiểu, Phản biện — one empty-context model call each,
-plus a checklist in code), a person approves. `specFlow` (`required` default | `on` | `off`, `/api/agent-behavior`, read per turn). Guide:
+plus a checklist in code), a person approves. `specFlow` (`on` default | `required` | `off`, `/api/agent-behavior`, read per turn). `/cook` runs
+the whole flow with no question (`specs::cook`). Guide:
 [docs/spec-flow.md](docs/spec-flow.md); design, review log and the decisions behind each rule: `plans/261027-1505-code-spec-flow/design.md`.
 
 Rules for Claude:
@@ -1758,6 +1759,14 @@ Rules for Claude:
   never the command: re-running `/review` cost four model calls and could overwrite a complete review. A channel sends the command's own words,
   not the formatted batch, and moves its cursor only to that message.
 - **The `<spec>` block rides in the turn context** (beside recall, never stored, ≤ 1,200 characters, `</spec` defused).
+- **`/cook` is armed by the gateway and driven by the pool** (`specs::cook`). The person's `/cook` passing `dispatch` arms the chat
+  (`cook::check` → `arm`); `cook::start` takes the arm, so a schedule or DAG sending the same words gets a notice. After each successful turn
+  of a running chat, `AgentPool::continue_cook` asks `cook::next_step`: the daemon reviews and approves (`try_approve`, `via: "cook"`), the
+  agent writes, fixes or builds in the next turn (`process_and_wait_inner`, same queue slot). At most `MAX_REVIEWS` (3) reviews, then the
+  approval is forced and the 🍳 note and the build prompt say so. A stop, an aborted or failed turn, or a destroyed core calls
+  `cook::forget`; a review that finishes after a stop records nothing. Cook turns start `[Spec flow — COOK` (`is_cook`): they are rewritten
+  turns, but they ask nobody, so the loop's "act, don't ask" send-back applies to them (its named files come from `request_of`, not the
+  instructions, which name the spec and the findings' files).
 - **Prompt templates keep hints off heading lines.** e4b copied `## Options   (2-3 approaches…)` and turned every task into
   `### Tasks   (- [ ] T1) …`, so the spec had no checkboxes; hints are separate lines now (`templates_keep_hints_out_of_heading_lines`).
 

@@ -14,6 +14,7 @@
 //! `<SENCLAW_HOME>/specs/<key>/state.json`, written only by the daemon.
 
 pub mod commands;
+pub mod cook;
 pub mod gate;
 pub mod review;
 

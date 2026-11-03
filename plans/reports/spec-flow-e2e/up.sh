@@ -10,7 +10,7 @@ for p in $UI $WS $MOCK; do
 done
 rm -rf $S; mkdir -p $S/home/.senclaw $S/root $S/proj $S/log $S/mock
 cp -c "$BIN" $S/senclaw-bin 2>/dev/null || cp "$BIN" $S/senclaw-bin
-# no "specFlow" key: the default (required) is what is tested first
+# no "specFlow" key: the default is what is tested first
 cat > $S/home/.senclaw/config.json <<JSON
 {"llmConfigs":[{"id":"mock","label":"mock","provider":"custom","baseURL":"http://127.0.0.1:$MOCK/v1","modelName":"mock-model","adapt":"openai","apiKey":"local","maxTokens":2048,"contextLength":32000}],
  "activeLlmConfigId":"mock","activeQuickLlmConfigId":"mock","activeCognitiveLlmConfigId":"mock"}

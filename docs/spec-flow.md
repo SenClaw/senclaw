@@ -13,9 +13,20 @@ Model của Google ([nghiên cứu](../plans/reports/research-261027-1505-egm-el
 | `/review [đường dẫn]` | Bốn reviewer **không thấy cuộc trò chuyện** đọc spec: **Cảnh** (toàn cảnh: gốc vấn đề, thừa, dùng lại), **Kiểm** (code được từ đây không, khớp code thật không — cộng một danh sách kiểm bằng máy), **Hiểu** (người mới đọc có hiểu), **Phản biện** (phương án khác, điểm hỏng, rủi ro). Còn Blocker: agent xử lý từng finding (FIX / CONTEST / ESCALATE / DECLINE) và ghi vào `## Review Log`. Không còn Blocker: agent chỉ báo cáo, không đụng vào spec; bạn `/approve` luôn, hoặc nói rõ phần cần sửa rồi `/review` lại. |
 | `/approve` · `/approve force` | Duyệt bản spec hiện tại. Cần review của **đúng phiên bản này**, đủ 4 hướng, 0 Blocker; `force` bỏ qua phần review (vẫn cần đã có kế hoạch triển khai). |
 | `/spec` · `/spec use <path>` · `/spec done` · `/spec skip` | Trạng thái · mở spec có sẵn · đóng · bỏ qua cho một sửa nhỏ (chỉ khi `required`). |
+| `/cook <ý tưởng>` · `/cook` | Chạy hết luồng, **không hỏi lại**: agent viết spec đầy đủ và tự chọn mọi điểm còn mở → daemon review → còn Blocker thì agent tự sửa → review lại (tối đa 3 lần) → daemon duyệt → agent viết code, tick task, chạy test. Gõ riêng `/cook` thì đưa spec đang mở đi tiếp từ chỗ nó đang đứng. |
 
 Một brief (chưa có kế hoạch triển khai) cũng `/review` được: bốn hướng chạy ở chế độ brainstorm (có cần làm không / migration /
 dễ dùng không / chi phí và điểm hỏng).
+
+### `/cook`
+
+- **Gõ `/cook` chính là duyệt.** Lệnh chỉ chạy từ tin nhắn người gửi (cổng gateway "bật" chat đó); lịch hẹn, DAG, kanban gửi cùng
+  chữ thì chỉ nhận một thông báo. Lần duyệt ghi `via: cook`.
+- **Daemon nói nó đã làm gì**, bằng dòng 🍳 riêng giữa các lượt: kết quả mỗi lần review, lúc duyệt, lúc xong (số task đã tick).
+- **Sau 3 lần review vẫn còn Blocker thì vẫn duyệt, ghi `forced`**, dòng 🍳 nói còn bao nhiêu Blocker, và lượt viết code được dặn tự xử
+  lý chỗ spec sai hoặc thiếu. Spec viết 2 lần vẫn không có `## Detailed Implementation Plan` thì dừng.
+- Lượt viết code không được sửa phần thiết kế của spec (sửa là khoá code lại); chỉ tick `- [x]`.
+- Nút Stop dừng cả lượt chạy, kể cả lúc đang review giữa hai lượt (review đó không được ghi). Tin nhắn gửi trong lúc chạy chờ tới khi xong.
 
 ## Điều gì được bảo đảm
 
@@ -42,8 +53,8 @@ Settings → Agent behavior → **Spec flow** (`specFlow` trong `config.json`, `
 
 | Giá trị | Nghĩa |
 |---|---|
-| `required` (mặc định) | Phiên Code và chat dự án phải có spec được duyệt trước lần sửa đầu tiên; `/spec skip` cho sửa nhỏ. Chat thường trong git repo theo `on`. |
-| `on` | Chỉ thư mục đã có spec đang mở mới bị giữ. |
+| `on` (mặc định) | Không giữ gì cho tới khi bạn mở spec (`/brainstorm`, `/cook`); khi đó chỉ thư mục có spec đang mở bị giữ. |
+| `required` | Phiên Code và chat dự án phải có spec được duyệt trước lần sửa đầu tiên; `/spec skip` cho sửa nhỏ. Chat thường trong git repo theo `on`. |
 | `off` | Tắt khối `<spec>`, cổng và lệnh. File trong repo không bị đụng. |
 
 ## Lưu ở đâu

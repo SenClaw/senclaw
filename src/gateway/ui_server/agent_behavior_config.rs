@@ -28,9 +28,10 @@
 //! - **codeMaxTurns** / **maxRunTokens** / **finishJudge** — what one coding request may
 //!   use (500 turns, 10M tokens, no judge by default); a chat keeps its 30 turns.
 //!
-//! - **specFlow** — design before code (`crate::specs`): `required` (the default:
-//!   a Code session or project chat gets a spec approved before its first change),
-//!   `on` (only a folder with an open spec is held) or `off`.
+//! - **specFlow** — design before code (`crate::specs`): `on` (the default: only a
+//!   folder with an open spec is held, one the person started with `/brainstorm` or
+//!   `/cook`), `required` (a Code session or project chat gets a spec approved before
+//!   its first change) or `off`.
 //!
 //! All six are persisted in the global config (`~/.senclaw/config.json`) and
 //! read per-turn by `AgentPool`.
@@ -197,18 +198,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spec_flow_is_required_until_changed_and_refuses_an_unknown_value() {
+    async fn spec_flow_is_on_until_changed_and_refuses_an_unknown_value() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.json");
         let s = state(&config_path);
         let Json(v) = agent_behavior_get(State(s.clone())).await;
-        assert_eq!(v["specFlow"], "required", "{v}");
-        let v = post(&s, json!({"specFlow": "on"})).await;
-        assert_eq!(v["specFlow"], "on");
-        assert_eq!(crate::gateway::group_manager::get_spec_flow(&config_path), crate::specs::SpecFlow::On);
+        assert_eq!(v["specFlow"], "on", "{v}");
+        let v = post(&s, json!({"specFlow": "required"})).await;
+        assert_eq!(v["specFlow"], "required");
+        assert_eq!(crate::gateway::group_manager::get_spec_flow(&config_path), crate::specs::SpecFlow::Required);
         let body: AgentBehaviorBody = serde_json::from_value(json!({"specFlow": "sometimes"})).unwrap();
         assert!(agent_behavior_set(State(s.clone()), Json(body)).await.is_err());
-        assert_eq!(crate::gateway::group_manager::get_spec_flow(&config_path), crate::specs::SpecFlow::On);
+        assert_eq!(crate::gateway::group_manager::get_spec_flow(&config_path), crate::specs::SpecFlow::Required);
     }
 
     #[tokio::test]

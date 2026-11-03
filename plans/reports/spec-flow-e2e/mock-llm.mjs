@@ -139,7 +139,10 @@ http
       if (isLens) {
         const file = path.join(OUT, 'lens-answers.json');
         const answers = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-        out = { text: answers[lensId] ?? 'NONE' };
+        // {rounds:[{…},{…}]}: one answer set per review (four lens calls each), the last repeating.
+        const nth = Math.floor(((globalThis.lensCalls = (globalThis.lensCalls ?? 0) + 1) - 1) / 4);
+        const set = answers.rounds ? answers.rounds[Math.min(nth, answers.rounds.length - 1)] : answers;
+        out = { text: set[lensId] ?? 'NONE' };
         fs.writeFileSync(path.join(OUT, `lens-${String(n).padStart(4, '0')}-${lensId}.txt`), messages.map((m) => textOf(m.content)).join('\n----\n'));
       } else if (isJudge) {
         // finish judge: not complete the first time, complete after

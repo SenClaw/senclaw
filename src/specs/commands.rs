@@ -1,11 +1,12 @@
-//! The five chat commands of the spec flow.
+//! The six chat commands of the spec flow.
 //!
 //! `/approve` and `/spec …` are answered by the gateway with no model call
 //! ([`dispatch`]) — only a message a person sent through the gateway (WS, a
 //! channel, the Code-session REST chat) reaches them, never a schedule, a DAG or
-//! a tool. `/brainstorm`, `/draft` and `/review` are checked there too, then go
-//! to the agent: the pool turns them into the instructions for that turn
-//! ([`agent_prompt`]), running the review first for `/review`.
+//! a tool. `/brainstorm`, `/draft`, `/review` and `/cook` are checked there too,
+//! then go to the agent: the pool turns them into the instructions for that turn
+//! ([`agent_prompt`]), running the review first for `/review`. `/cook` runs the
+//! rest of the flow on its own ([`super::cook`]).
 
 use std::path::{Path, PathBuf};
 
@@ -39,9 +40,9 @@ fn approve_needs(path: &str, why: &str, can_force: bool) -> String {
     }
 }
 
-const NAMES: [&str; 5] = ["/brainstorm", "/draft", "/review", "/approve", "/spec"];
+const NAMES: [&str; 6] = ["/brainstorm", "/draft", "/review", "/approve", "/spec", "/cook"];
 
-/// `("/review", "docs/designs/x.md")` for a message that is one of the five
+/// `("/review", "docs/designs/x.md")` for a message that is one of the six
 /// commands: lower case, then a space or the end.
 fn split_command(text: &str) -> Option<(&'static str, &str)> {
     let t = text.trim();
@@ -54,7 +55,7 @@ fn split_command(text: &str) -> Option<(&'static str, &str)> {
 /// A command the agent carries out. Such a message must not join a running
 /// turn as mid-turn input: it waits in the queue so the pool can rewrite it.
 pub fn is_agent_command(text: &str) -> bool {
-    matches!(split_command(text), Some(("/brainstorm" | "/draft" | "/review", _)))
+    matches!(split_command(text), Some(("/brainstorm" | "/draft" | "/review" | "/cook", _)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,8 @@ pub enum AgentCommand {
     Brainstorm { idea: String },
     Draft { path: Option<String> },
     Review { path: Option<String> },
+    /// Write, review, approve and build with no question; an empty idea takes the open spec.
+    Cook { idea: String },
 }
 
 pub fn parse_agent_command(text: &str) -> Option<AgentCommand> {
@@ -71,6 +74,7 @@ pub fn parse_agent_command(text: &str) -> Option<AgentCommand> {
         "/brainstorm" => Some(AgentCommand::Brainstorm { idea: args.to_string() }),
         "/draft" => Some(AgentCommand::Draft { path }),
         "/review" => Some(AgentCommand::Review { path }),
+        "/cook" => Some(AgentCommand::Cook { idea: args.to_string() }),
         _ => None,
     }
 }
@@ -107,6 +111,10 @@ pub fn dispatch_in(
         }
         gate::skip(&binding.jid);
         return Some(SKIPPED.into());
+    }
+    if name == "/cook" {
+        // Typing it is the approval the run will record: the chat is armed here.
+        return super::cook::check(args, &binding.jid, dir, store);
     }
     let Some(dir) = dir else { return Some(NO_FOLDER.into()) };
     let found = store.find_root(&dir);
@@ -153,7 +161,7 @@ fn resolve(store: &SpecStore, dir: &Path, given: Option<&str>) -> Result<(PathBu
 /// kanban too, and none of them may switch which spec a folder is held to — a
 /// scheduled `/draft docs/designs/old.md` would reopen an old approved spec
 /// with no person involved. The gateway opens a person's path before this runs.
-fn resolve_open(store: &SpecStore, dir: &Path, given: Option<&str>) -> Result<(PathBuf, String), String> {
+pub(super) fn resolve_open(store: &SpecStore, dir: &Path, given: Option<&str>) -> Result<(PathBuf, String), String> {
     let (root, rel) = resolve(store, dir, given)?;
     let open = store.load(&root).map(|s| s.active).unwrap_or_default();
     if open != rel {
@@ -179,45 +187,50 @@ fn now() -> String {
 }
 
 fn approve(store: &SpecStore, dir: &Path, via: &str, force: bool) -> String {
-    let Some((root, state)) = store.find_root(dir) else { return no_spec(dir) };
+    try_approve(store, dir, via, force).unwrap_or_else(|why| why)
+}
+
+/// [`approve`], telling an approval (`Ok`, also "already approved") from a refusal.
+pub(super) fn try_approve(store: &SpecStore, dir: &Path, via: &str, force: bool) -> Result<String, String> {
+    let Some((root, state)) = store.find_root(dir) else { return Err(no_spec(dir)) };
     let rel = state.active.clone();
     let Ok(text) = std::fs::read_to_string(root.join(&rel)) else {
-        return approve_needs(&rel, "the file does not exist", false);
+        return Err(approve_needs(&rel, "the file does not exist", false));
     };
     if !has_detailed_plan(&text) {
-        return approve_needs(&rel, "it has no \"## Detailed Implementation Plan\" yet (run /draft)", false);
+        return Err(approve_needs(&rel, "it has no \"## Detailed Implementation Plan\" yet (run /draft)", false));
     }
     let entry = state.specs.get(&rel);
     let (stage, hash) = stage_of(Some(&text), entry);
     let hash = hash.unwrap_or_default();
     if stage == Stage::Approved {
-        return format!("{rel} is already approved (version {}).", &hash[..8]);
+        return Ok(format!("{rel} is already approved (version {}).", &hash[..8]));
     }
     if !force {
         let review = entry.and_then(|e| e.review.as_ref()).filter(|r| r.hash == hash && r.mode == "design");
         let Some(review) = review else {
-            return approve_needs(&rel, "it has not been reviewed in its current version (run /review)", true);
+            return Err(approve_needs(&rel, "it has not been reviewed in its current version (run /review)", true));
         };
         if !review.complete {
             let unfinished: Vec<String> =
                 review.lenses.iter().filter(|(_, s)| s.as_str() != "ok").map(|(l, s)| format!("{l}: {s}")).collect();
-            return approve_needs(&rel, &format!("the last review did not finish ({})", unfinished.join(", ")), true);
+            return Err(approve_needs(&rel, &format!("the last review did not finish ({})", unfinished.join(", ")), true));
         }
         if review.blocker > 0 {
-            return approve_needs(&rel, &format!("the last review has {} blocker(s)", review.blocker), true);
+            return Err(approve_needs(&rel, &format!("the last review has {} blocker(s)", review.blocker), true));
         }
     }
     let approval = super::Approval { hash: hash.clone(), at: now(), via: via.into(), forced: force };
     if let Err(e) = store.update(&root, |s| s.specs.entry(rel.clone()).or_default().approval = Some(approval)) {
-        return format!("Cannot approve {rel}: the record could not be saved ({e}).");
+        return Err(format!("Cannot approve {rel}: the record could not be saved ({e})."));
     }
-    format!(
+    Ok(format!(
         "Approved {rel} (version {}{}). Code changes in {} are unlocked; every chat reads this spec before its first \
          change. Editing the design text locks them again until /review and /approve.",
         &hash[..8],
         if force { ", forced" } else { "" },
         root.display()
-    )
+    ))
 }
 
 fn spec_command(store: &SpecStore, dir: &Path, args: &str) -> String {
@@ -253,7 +266,7 @@ fn spec_command(store: &SpecStore, dir: &Path, args: &str) -> String {
     }
 }
 
-fn open_spec(state: &mut State, rel: &str, title: &str) {
+pub(super) fn open_spec(state: &mut State, rel: &str, title: &str) {
     state.active = rel.to_string();
     let entry = state.specs.entry(rel.to_string()).or_insert_with(|| SpecEntry { created_at: now(), ..Default::default() });
     if entry.title.is_empty() {
@@ -313,8 +326,9 @@ pub fn status_text_in(root: &Path, state: &State, store: Option<&SpecStore>) -> 
 }
 
 /// The turn the agent gets instead of the bare command, or `None` when the
-/// message is not one of the three (or the flow is off: the words then go to
-/// the agent as written). `/review` runs the four lenses before returning.
+/// message is not one of the four (or the flow is off: the words then go to
+/// the agent as written). `/review` runs the four lenses before returning, and
+/// `/cook` may run a review too.
 pub async fn agent_prompt(
     text: &str,
     binding: &GroupBinding,
@@ -325,6 +339,9 @@ pub async fn agent_prompt(
     let command = parse_agent_command(text)?;
     if configured == SpecFlow::Off {
         return None;
+    }
+    if let AgentCommand::Cook { idea } = &command {
+        return Some(super::cook::start(text, idea, &binding.jid, session_dir(binding), store, model).await);
     }
     Some(agent_prompt_in(text, command, session_dir(binding), store, model).await)
 }
@@ -377,10 +394,12 @@ pub async fn agent_prompt_in(
             }
             Err(reply) => notice(text, &reply),
         },
+        // Only a person's armed chat starts a run, and this path knows no chat.
+        AgentCommand::Cook { .. } => notice(text, super::cook::NOT_ARMED),
     }
 }
 
-fn save_report(store: &SpecStore, root: &Path, rel: &str, result: &review::Review) -> String {
+pub(super) fn save_report(store: &SpecStore, root: &Path, rel: &str, result: &review::Review) -> String {
     let stem = Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "spec".into());
     let name = format!("reviews/{stem}-{}.md", chrono::Local::now().format("%Y%m%dT%H%M%S"));
     let path = store.dir_for(root).join(&name);
@@ -539,12 +558,12 @@ pub fn blocked_warning(targets: &[String], reason: &str, vietnamese: bool) -> St
     }
 }
 
-fn header(kind: &str, text: &str) -> String {
+pub(super) fn header(kind: &str, text: &str) -> String {
     format!("[Spec flow — {kind}] The person ran a spec command. Their message, verbatim:\n<request>\n{}\n</request>\n", text.trim())
 }
 
 /// A command that cannot run: the agent only passes the reason on.
-fn notice(text: &str, reason: &str) -> String {
+pub(super) fn notice(text: &str, reason: &str) -> String {
     format!(
         "{}It cannot run: {reason}\nTell the person exactly that, in their language, and do nothing else.",
         header("NOTICE", text)

@@ -2158,16 +2158,16 @@ pub async fn query(
         // reply the person reads, not on the message kept for the model, which would copy it.
         let reported = if tool_uses.is_empty() && config.coding_session && !config.is_subagent && !forcing_final && unverified_edit && verify_nudges >= MAX_VERIFY_NUDGES {
             let command = suggested_check(&config.working_dir, &messages, last_edit_path.as_deref());
-            let vietnamese = crate::docs::has_vietnamese_diacritics(&original_prompt) || crate::docs::has_vietnamese_diacritics(&text_content);
+            let vietnamese = crate::docs::has_vietnamese_diacritics(crate::specs::commands::request_of(&original_prompt)) || crate::docs::has_vietnamese_diacritics(&text_content);
             warn!("[{}] finishing with edited source and no check run - warning attached to the answer", config.agent_id);
             format!("{}\n\n{}", text_content.trim_end(), unverified_warning(command.as_deref(), vietnamese))
         } else if tool_uses.is_empty() && config.coding_session && !config.is_subagent && !forcing_final && unapplied_nudges >= MAX_UNAPPLIED_NUDGES && !edits.unchanged().is_empty() {
-            let vietnamese = crate::docs::has_vietnamese_diacritics(&original_prompt) || crate::docs::has_vietnamese_diacritics(&text_content);
+            let vietnamese = crate::docs::has_vietnamese_diacritics(crate::specs::commands::request_of(&original_prompt)) || crate::docs::has_vietnamese_diacritics(&text_content);
             let unchanged = edits.unchanged();
             warn!("[{}] finishing with edits refused on {} - warning attached to the answer", config.agent_id, short_names(&unchanged));
             format!("{}\n\n{}", text_content.trim_end(), unapplied_edits_warning(&unchanged, vietnamese))
         } else if let Some(skill) = skill_unused.as_ref().filter(|_| tool_uses.is_empty() && !config.is_subagent && !forcing_final && skill_nudges >= MAX_SKILL_NUDGES) {
-            let vietnamese = crate::docs::has_vietnamese_diacritics(&original_prompt) || crate::docs::has_vietnamese_diacritics(&text_content);
+            let vietnamese = crate::docs::has_vietnamese_diacritics(crate::specs::commands::request_of(&original_prompt)) || crate::docs::has_vietnamese_diacritics(&text_content);
             warn!("[{}] finishing after loading skill {skill} with no tool called - warning attached to the answer", config.agent_id);
             format!("{}\n\n{}", text_content.trim_end(), skill_unused_warning(skill, vietnamese))
         } else {
@@ -2303,12 +2303,17 @@ pub async fn query(
                         None
                     } else if announces_without_acting(&text_content) {
                         Some(("ends on a colon", announce_nudge()))
-                    } else if !acted && !crate::specs::commands::is_rewritten(&original_prompt) {
-                        // Not on a spec-flow step: there asking the person one question at a time
-                        // is the job. This nudge told gemma-4-e4b "do not ask for approval" in the
-                        // middle of /brainstorm, and it wrote the brief without asking anything.
-                        // Nothing edited or run yet. Files the request names that no call has touched.
-                        let unopened: Vec<String> = files_named_in(&original_prompt)
+                    } else if !acted
+                        && (!crate::specs::commands::is_rewritten(&original_prompt)
+                            || crate::specs::cook::is_cook(&original_prompt))
+                    {
+                        // Not on a spec-flow step that talks with the person: there asking one
+                        // question at a time is the job. This nudge told gemma-4-e4b "do not ask
+                        // for approval" in the middle of /brainstorm, and it wrote the brief
+                        // without asking anything. A `/cook` step asks nobody, so it keeps it.
+                        // Nothing edited or run yet. Files the person's words name that no call
+                        // has touched (a rewritten turn also names files in its instructions).
+                        let unopened: Vec<String> = files_named_in(crate::specs::commands::request_of(&original_prompt))
                             .into_iter()
                             .filter(|f| {
                                 let base = f.rsplit('/').next().unwrap_or(f);

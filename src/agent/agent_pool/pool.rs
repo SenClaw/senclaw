@@ -2398,6 +2398,7 @@ impl AgentPool {
         match loop_result {
             LoopResult::Success => {
                 if !self.state.lock().unwrap().cores.contains(&jid_owned) {
+                    crate::specs::cook::forget(&jid_owned);
                     return Err(anyhow::anyhow!("Agent destroyed during processing"));
                 }
                 tracing::info!(
@@ -2417,9 +2418,15 @@ impl AgentPool {
                     // could consume SessionError — incorrectly marking tasks done on LLM failure.)
                     self.notify_dispatch_if_pending(&jid_owned, dispatch_task_id.as_deref());
                 }
+                if crate::specs::cook::is_running(&jid_owned) {
+                    return self
+                        .continue_cook(&jid_owned, group, global_config_path.as_deref(), bot_token.as_deref(), retries_left)
+                        .await;
+                }
                 Ok(())
             }
             LoopResult::Aborted(reason) => {
+                crate::specs::cook::forget(&jid_owned);
                 tracing::warn!(
                     "[AgentPool] PAW stopped jid={jid_owned} dispatch_task={} reason={reason}",
                     dispatch_task_id.as_deref().unwrap_or("-")
@@ -2475,6 +2482,7 @@ impl AgentPool {
                     ))
                     .await
                 } else if is_network || is_preservable {
+                    crate::specs::cook::forget(&jid_owned);
                     tracing::warn!(
                         "[AgentPool] {} error for {jid_owned}: {msg}, preserving session context",
                         if is_preservable && !is_network {
@@ -2508,6 +2516,7 @@ impl AgentPool {
                         .await;
                     Err(anyhow::anyhow!(msg))
                 } else {
+                    crate::specs::cook::forget(&jid_owned);
                     self.destroy_inner(&jid_owned).await;
                     if let Some(sink) = self.agent_event_sink.lock().unwrap().as_ref() {
                         sink.notify_agent_state(&jid_owned, "idle");
@@ -2530,6 +2539,46 @@ impl AgentPool {
                     .await;
                     Err(anyhow::anyhow!(msg))
                 }
+            }
+        }
+    }
+
+    /// `/cook`: after a successful turn of a running chat, the daemon's part of
+    /// the flow (review, approval) and then the agent's next turn (fix or build).
+    /// The run holds the chat's queue until it ends, as one long request would.
+    async fn continue_cook(
+        &self,
+        jid: &str,
+        group: &GroupBinding,
+        config_path: Option<&Path>,
+        bot_token: Option<&str>,
+        retries_left: u32,
+    ) -> Result<()> {
+        let Some(path) = config_path else {
+            crate::specs::cook::forget(jid);
+            return Ok(());
+        };
+        let model = crate::specs::review::ConfiguredModel {
+            config_path: path.to_path_buf(),
+            profile: group.llm_config_id.clone(),
+            jid: jid.to_string(),
+            usage: crate::usage::global(),
+        };
+        self.send_typing(jid, true, bot_token);
+        let step = crate::specs::cook::next_step(jid, &crate::specs::SpecStore::default_store(), &model).await;
+        self.send_typing(jid, false, bot_token);
+        match step {
+            crate::specs::cook::Step::Turn { note, prompt } => {
+                if let Some(note) = note {
+                    self.broadcast_reply(jid, &note, bot_token).await;
+                }
+                Box::pin(self.process_and_wait_inner(jid, group, &prompt, retries_left)).await
+            }
+            crate::specs::cook::Step::Done(note) => {
+                if let Some(note) = note {
+                    self.broadcast_reply(jid, &note, bot_token).await;
+                }
+                Ok(())
             }
         }
     }
@@ -2845,6 +2894,8 @@ impl AgentPool {
     /// [`Self::clear_llm_session_history`] was called first (stop_and_clear).
     /// Mirrors TS 1087–1147.
     pub async fn stop_agent(&self, jid: &str) {
+        // A running `/cook` ends with the stop, also between two of its turns.
+        crate::specs::cook::forget(jid);
         // 1. Notify dispatch if this agent is executing a subtask.
         if let Some(bridge) = self.dispatch_bridge.lock().unwrap().as_ref() {
             bridge.notify_error(jid, "Agent stopped by user");
