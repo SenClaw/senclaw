@@ -15,8 +15,16 @@
 
 pub mod commands;
 pub mod cook;
+pub mod loop_run;
 pub mod gate;
 pub mod review;
+
+/// Ends whatever `/cook`, `/spec <request>` or `/loop` run the chat has: a stop,
+/// an aborted or failed turn, a destroyed core.
+pub fn forget_runs(jid: &str) {
+    cook::forget(jid);
+    loop_run::forget(jid);
+}
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};

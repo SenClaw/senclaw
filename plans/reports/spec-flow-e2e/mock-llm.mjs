@@ -30,7 +30,8 @@ function plan(messages) {
     const m = messages[i];
     if (m.role !== 'user') continue;
     const t = textOf(m.content);
-    const kind = (t.match(/\[Spec flow — ([A-Z ]+)\]/) ?? [])[1];
+    const loop = t.match(/\[Loop — ROUND (\d+)\]/);
+    const kind = loop ? `LOOP ${loop[1]}` : (t.match(/\[Spec flow — ([A-Z ]+)\]/) ?? [])[1];
     const hit = t.match(/§§STEPS(\{[\s\S]*?\})§§/) ?? t.match(/¶¶STEPS(\{[\s\S]*?\})¶¶/);
     if (kind) {
       const file = path.join(OUT, `spec-steps-${kind.replace(/ /g, '_')}.json`);
@@ -121,7 +122,7 @@ http
       const n = ++seq;
       const sys = messages.filter((m) => m.role === 'system').map((m) => textOf(m.content)).join('\n----\n');
       fs.writeFileSync(path.join(OUT, 'sys', `${String(n).padStart(4, '0')}.txt`), sys);
-      if (/§§STEPS|¶¶STEPS|Spec flow —|<spec>/.test(raw)) fs.writeFileSync(path.join(OUT, 'bodies', `${String(n).padStart(4, '0')}.json`), raw);
+      if (/§§STEPS|¶¶STEPS|Spec flow —|Loop — ROUND|<spec>/.test(raw)) fs.writeFileSync(path.join(OUT, 'bodies', `${String(n).padStart(4, '0')}.json`), raw);
       const { directive, done, results, nudges } = plan(messages);
       const tools = (body.tools ?? []).map((t) => t.function?.name ?? t.name);
       if (directive && !fs.existsSync(path.join(OUT, 'tools.json'))) fs.writeFileSync(path.join(OUT, 'tools.json'), JSON.stringify(body.tools ?? [], null, 1));

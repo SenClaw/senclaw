@@ -1,12 +1,14 @@
-//! The six chat commands of the spec flow.
+//! The chat commands of the spec flow, and `/loop`.
 //!
 //! `/approve` and `/spec …` are answered by the gateway with no model call
 //! ([`dispatch`]) — only a message a person sent through the gateway (WS, a
 //! channel, the Code-session REST chat) reaches them, never a schedule, a DAG or
-//! a tool. `/brainstorm`, `/draft`, `/review` and `/cook` are checked there too,
-//! then go to the agent: the pool turns them into the instructions for that turn
-//! ([`agent_prompt`]), running the review first for `/review`. `/cook` runs the
-//! rest of the flow on its own ([`super::cook`]).
+//! a tool. `/brainstorm`, `/draft`, `/review`, `/cook`, `/spec <request>` and
+//! `/loop` are checked there too, then go to the agent: the pool turns them into
+//! the instructions for that turn ([`agent_prompt`]), running the review first
+//! for `/review`. `/cook` and `/spec <request>` run the rest of the flow on their
+//! own ([`super::cook`]); `/loop` repeats a request until it is done
+//! ([`super::loop_run`]) and works with the spec flow off.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +24,8 @@ pub const NO_FOLDER: &str =
     "This chat has no project folder (a Code session, a project chat or a git repository is needed).";
 pub const SKIPPED: &str = "Spec check skipped for this chat until its history is cleared.";
 const BRAINSTORM_USAGE: &str = "Usage: /brainstorm <idea> — say in a sentence what you want built.";
-const SPEC_USAGE: &str = "Usage: /spec · /spec use <docs/designs/file.md> · /spec done · /spec skip";
+const SPEC_USAGE: &str =
+    "Usage: /spec <request> · /spec · /spec use <docs/designs/file.md> · /spec done · /spec skip";
 
 pub fn busy(path: &str) -> String {
     format!("{path} is still open. Continue it with /draft or /review, or close it with /spec done.")
@@ -40,9 +43,9 @@ fn approve_needs(path: &str, why: &str, can_force: bool) -> String {
     }
 }
 
-const NAMES: [&str; 6] = ["/brainstorm", "/draft", "/review", "/approve", "/spec", "/cook"];
+const NAMES: [&str; 7] = ["/brainstorm", "/draft", "/review", "/approve", "/spec", "/cook", "/loop"];
 
-/// `("/review", "docs/designs/x.md")` for a message that is one of the six
+/// `("/review", "docs/designs/x.md")` for a message that is one of the
 /// commands: lower case, then a space or the end.
 fn split_command(text: &str) -> Option<(&'static str, &str)> {
     let t = text.trim();
@@ -55,7 +58,24 @@ fn split_command(text: &str) -> Option<(&'static str, &str)> {
 /// A command the agent carries out. Such a message must not join a running
 /// turn as mid-turn input: it waits in the queue so the pool can rewrite it.
 pub fn is_agent_command(text: &str) -> bool {
-    matches!(split_command(text), Some(("/brainstorm" | "/draft" | "/review" | "/cook", _)))
+    match split_command(text) {
+        Some(("/brainstorm" | "/draft" | "/review" | "/cook" | "/loop", _)) => true,
+        Some(("/spec", args)) => spec_request(args).is_some(),
+        _ => false,
+    }
+}
+
+/// `/spec <request>`: the words after `/spec` when they are not one of its
+/// subcommands (`done`, `skip`, `use <one path>`).
+fn spec_request(args: &str) -> Option<&str> {
+    let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
+    let subcommand = match sub {
+        "" => true,
+        "done" | "skip" => rest.is_empty(),
+        "use" => !rest.contains(char::is_whitespace),
+        _ => false,
+    };
+    (!subcommand).then_some(args)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +85,10 @@ pub enum AgentCommand {
     Review { path: Option<String> },
     /// Write, review, approve and build with no question; an empty idea takes the open spec.
     Cook { idea: String },
+    /// Write and review a spec with no question, and stop before the approval.
+    Spec { request: String },
+    /// Work on the request turn after turn until it is done.
+    Loop { request: String },
 }
 
 pub fn parse_agent_command(text: &str) -> Option<AgentCommand> {
@@ -75,6 +99,8 @@ pub fn parse_agent_command(text: &str) -> Option<AgentCommand> {
         "/draft" => Some(AgentCommand::Draft { path }),
         "/review" => Some(AgentCommand::Review { path }),
         "/cook" => Some(AgentCommand::Cook { idea: args.to_string() }),
+        "/spec" => spec_request(args).map(|r| AgentCommand::Spec { request: r.to_string() }),
+        "/loop" => Some(AgentCommand::Loop { request: args.to_string() }),
         _ => None,
     }
 }
@@ -96,6 +122,16 @@ pub fn dispatch_in(
     dir: Option<PathBuf>,
 ) -> Option<String> {
     let (name, args) = split_command(text)?;
+    if name == "/loop" {
+        // Not a spec-flow step: it runs with the flow off too. A folder an open
+        // spec holds is refused, since no round could change a file there.
+        if configured != SpecFlow::Off && !args.is_empty() {
+            if let Some(reply) = dir.as_deref().and_then(|d| held_by_open_spec(store, d)) {
+                return Some(reply);
+            }
+        }
+        return super::loop_run::check(args, &binding.jid);
+    }
     if configured == SpecFlow::Off {
         return Some(OFF.into());
     }
@@ -114,7 +150,12 @@ pub fn dispatch_in(
     }
     if name == "/cook" {
         // Typing it is the approval the run will record: the chat is armed here.
-        return super::cook::check(args, &binding.jid, dir, store);
+        return super::cook::check(args, &binding.jid, dir, store, super::cook::Goal::Build);
+    }
+    if name == "/spec" {
+        if let Some(request) = spec_request(args) {
+            return super::cook::check(request, &binding.jid, dir, store, super::cook::Goal::Spec);
+        }
     }
     let Some(dir) = dir else { return Some(NO_FOLDER.into()) };
     let found = store.find_root(&dir);
@@ -337,13 +378,23 @@ pub async fn agent_prompt(
     model: &dyn LensModel,
 ) -> Option<String> {
     let command = parse_agent_command(text)?;
+    if let AgentCommand::Loop { request } = &command {
+        return Some(super::loop_run::start(text, request, &binding.jid));
+    }
     if configured == SpecFlow::Off {
         return None;
     }
-    if let AgentCommand::Cook { idea } = &command {
-        return Some(super::cook::start(text, idea, &binding.jid, session_dir(binding), store, model).await);
+    let dir = session_dir(binding);
+    match &command {
+        AgentCommand::Cook { idea } => {
+            return Some(super::cook::start(text, idea, &binding.jid, dir, store, model, super::cook::Goal::Build).await)
+        }
+        AgentCommand::Spec { request } => {
+            return Some(super::cook::start(text, request, &binding.jid, dir, store, model, super::cook::Goal::Spec).await)
+        }
+        _ => {}
     }
-    Some(agent_prompt_in(text, command, session_dir(binding), store, model).await)
+    Some(agent_prompt_in(text, command, dir, store, model).await)
 }
 
 pub async fn agent_prompt_in(
@@ -396,6 +447,8 @@ pub async fn agent_prompt_in(
         },
         // Only a person's armed chat starts a run, and this path knows no chat.
         AgentCommand::Cook { .. } => notice(text, super::cook::NOT_ARMED),
+        AgentCommand::Spec { .. } => notice(text, super::cook::NOT_ARMED_SPEC),
+        AgentCommand::Loop { .. } => notice(text, super::loop_run::NOT_ARMED),
     }
 }
 
@@ -416,12 +469,34 @@ pub(super) fn save_report(store: &SpecStore, root: &Path, rel: &str, result: &re
 
 /// A turn this module wrote (it starts with the step's header).
 pub fn is_rewritten(prompt: &str) -> bool {
-    prompt.starts_with("[Spec flow — ")
+    prompt.starts_with("[Spec flow — ") || super::loop_run::is_loop(prompt)
+}
+
+/// A rewritten turn that asks the person nothing (`/cook`, `/spec <request>`,
+/// `/loop`): the loop's "act, don't ask" send-back applies to it.
+pub fn asks_nobody(prompt: &str) -> bool {
+    super::cook::is_cook(prompt) || super::loop_run::is_loop(prompt)
 }
 
 /// The person's own words in a turn this module wrote (between `<request>`
 /// tags), else the prompt itself: what to read the person's language from — the
 /// rest of a rewritten turn is English instructions and Vietnamese lens names.
+/// The open spec of `dir`'s folder when it is not approved: code changes there
+/// are held, so a `/loop` could not do anything.
+fn held_by_open_spec(store: &SpecStore, dir: &Path) -> Option<String> {
+    let (root, state) = store.find_root(dir)?;
+    let text = std::fs::read_to_string(root.join(&state.active)).ok()?;
+    if stage_of(Some(&text), state.specs.get(&state.active)).0 == Stage::Approved {
+        return None;
+    }
+    Some(format!(
+        "{} is open and not approved, so code changes in {} are held. Take it to code with /cook, approve it with \
+         /approve, or close it with /spec done; then run /loop again.",
+        state.active,
+        root.display()
+    ))
+}
+
 pub fn request_of(prompt: &str) -> &str {
     if !is_rewritten(prompt) {
         return prompt;
@@ -705,6 +780,64 @@ mod tests {
     }
 
     #[test]
+    fn spec_with_words_is_a_request_unless_they_are_a_subcommand() {
+        for sub in ["/spec", "/spec done", "/spec skip", "/spec use docs/designs/a.md"] {
+            assert!(!is_agent_command(sub), "{sub}");
+            assert_eq!(parse_agent_command(sub), None, "{sub}");
+        }
+        for request in ["/spec add a due date to todos", "/spec done list for finished items", "/spec use dark mode in settings"] {
+            assert!(is_agent_command(request), "{request}");
+            assert!(matches!(parse_agent_command(request), Some(AgentCommand::Spec { .. })), "{request}");
+        }
+        assert!(is_agent_command("/loop make the tests pass"));
+        assert_eq!(parse_agent_command("/loop make the tests pass"), Some(AgentCommand::Loop { request: "make the tests pass".into() }));
+        assert!(!is_agent_command("/looping"));
+    }
+
+    #[test]
+    fn spec_request_arms_the_chat_and_waits_for_an_open_spec() {
+        let e = env();
+        assert!(e.run("/spec add a due date", "spec-arm", SpecFlow::On).is_none());
+        assert!(super::super::cook::is_armed_for_test("spec-arm"));
+        let rel = open(&e, &full_spec());
+        let reply = e.run("/spec add another thing", "spec-arm", SpecFlow::On).unwrap();
+        assert!(reply.contains(&rel) && reply.contains("/cook takes it to code"), "{reply}");
+        // The subcommands still answer at the gateway.
+        assert!(e.run("/spec", "spec-arm", SpecFlow::On).unwrap().starts_with(&rel));
+        assert_eq!(e.run("/spec add x", "spec-arm", SpecFlow::Off).as_deref(), Some(OFF));
+        super::super::forget_runs("spec-arm");
+    }
+
+    #[test]
+    fn loop_runs_with_the_flow_off_but_not_in_a_folder_a_spec_holds() {
+        let e = env();
+        assert_eq!(e.run("/loop", "loop-gw", SpecFlow::On).as_deref(), Some(super::super::loop_run::USAGE));
+        assert!(e.run("/loop make the tests pass", "loop-gw", SpecFlow::Off).is_none());
+        assert!(e.run("/loop make the tests pass", "loop-gw", SpecFlow::On).is_none());
+        // An open spec that is not approved holds the folder: no round could change a file.
+        let rel = open(&e, &full_spec());
+        let reply = e.run("/loop make the tests pass", "loop-gw", SpecFlow::On).unwrap();
+        assert!(reply.contains(&rel) && reply.contains("/cook") && reply.contains("/loop again"), "{reply}");
+        // With the flow off nothing is held.
+        assert!(e.run("/loop make the tests pass", "loop-gw", SpecFlow::Off).is_none());
+        // Approved: the folder is free again.
+        reviewed(&e, &rel, true, 0);
+        assert!(e.run("/approve", "loop-gw", SpecFlow::On).unwrap().starts_with("Approved"));
+        assert!(e.run("/loop make the tests pass", "loop-gw", SpecFlow::On).is_none());
+        super::super::forget_runs("loop-gw");
+    }
+
+    #[test]
+    fn a_loop_turn_counts_as_rewritten_and_asks_nobody() {
+        let jid = "loop-rewrite";
+        super::super::loop_run::check("x", jid);
+        let prompt = super::super::loop_run::start("/loop x", "x", jid);
+        assert!(is_rewritten(&prompt) && asks_nobody(&prompt));
+        assert!(!asks_nobody(&brainstorm_prompt("/brainstorm x", "docs/designs/x.md", "2026-11-03")));
+        super::super::forget_runs(jid);
+    }
+
+    #[test]
     fn off_replies_off() {
         let e = env();
         assert_eq!(e.run("/approve", "c", SpecFlow::Off).as_deref(), Some(OFF));
@@ -822,7 +955,10 @@ mod tests {
         assert!(e.run("/spec use docs/designs/../../x.md", "c", SpecFlow::On).unwrap().starts_with("Not a spec"));
         assert!(e.run("/spec done", "c", SpecFlow::On).unwrap().starts_with("Closed docs/designs/other.md"));
         assert!(e.store.find_root(&e.root).is_none());
-        assert!(e.run("/spec bogus", "c", SpecFlow::On).unwrap().starts_with("Usage: /spec"));
+        assert!(e.run("/spec use", "c", SpecFlow::On).unwrap().starts_with("Usage: /spec <request>"));
+        // Any other words are a request: the chat is armed and the agent writes the spec.
+        assert!(e.run("/spec bogus", "c", SpecFlow::On).is_none());
+        super::super::forget_runs("c");
     }
 
     #[test]

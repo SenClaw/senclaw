@@ -2305,12 +2305,12 @@ pub async fn query(
                         Some(("ends on a colon", announce_nudge()))
                     } else if !acted
                         && (!crate::specs::commands::is_rewritten(&original_prompt)
-                            || crate::specs::cook::is_cook(&original_prompt))
+                            || crate::specs::commands::asks_nobody(&original_prompt))
                     {
                         // Not on a spec-flow step that talks with the person: there asking one
                         // question at a time is the job. This nudge told gemma-4-e4b "do not ask
                         // for approval" in the middle of /brainstorm, and it wrote the brief
-                        // without asking anything. A `/cook` step asks nobody, so it keeps it.
+                        // without asking anything. `/cook`, `/spec <request>` and `/loop` ask nobody, so they keep it.
                         // Nothing edited or run yet. Files the person's words name that no call
                         // has touched (a rewritten turn also names files in its instructions).
                         let unopened: Vec<String> = files_named_in(crate::specs::commands::request_of(&original_prompt))

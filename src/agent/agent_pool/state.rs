@@ -27,6 +27,11 @@ pub(crate) struct State {
     pub dispatch_workspace_overrides: HashMap<String, String>,
     pub dispatch_executing: HashSet<String>,
     pub last_dispatch_replies: HashMap<String, String>,
+    /// The next turn a `/cook` or `/loop` run queued after a successful turn.
+    /// The turn loop in `process_and_wait_inner_with_attachments` runs it: a
+    /// turn that called the next one itself nested one future per turn, and a
+    /// `/loop` with no round limit overflowed the worker's stack (~75 rounds).
+    pub next_run_turns: HashMap<String, String>,
     pub dispatch_task_map: HashMap<String, String>,
 
     // process_and_wait event bridge (per-jid) — sender set by PAW before
@@ -66,6 +71,7 @@ impl State {
             dispatch_workspace_overrides: HashMap::new(),
             dispatch_executing: HashSet::new(),
             last_dispatch_replies: HashMap::new(),
+            next_run_turns: HashMap::new(),
             dispatch_task_map: HashMap::new(),
             process_event_txs: HashMap::new(),
             active_timer_resets: HashMap::new(),

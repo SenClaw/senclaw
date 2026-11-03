@@ -1718,7 +1718,8 @@ Rules for Claude:
 `/brainstorm` → `/draft` → `/review` → `/approve`, after Google's Elephant-Goldfish Model: the chat's agent writes the spec into the repo
 (`docs/designs/*.md`), four reviewers that never saw the conversation read it (Cảnh, Kiểm, Hiểu, Phản biện — one empty-context model call each,
 plus a checklist in code), a person approves. `specFlow` (`on` default | `required` | `off`, `/api/agent-behavior`, read per turn). `/cook` runs
-the whole flow with no question (`specs::cook`). Guide:
+the whole flow with no question (`specs::cook`), `/spec <request>` the same up to the approval (`cook::Goal::Spec`), and `/loop <request>`
+repeats a turn until the reply ends `LOOP: DONE` (`specs::loop_run`, no round limit, works with the flow off). Guide:
 [docs/spec-flow.md](docs/spec-flow.md); design, review log and the decisions behind each rule: `plans/261027-1505-code-spec-flow/design.md`.
 
 Rules for Claude:
@@ -1791,6 +1792,16 @@ Rules for Claude:
   `cook::forget`; a review that finishes after a stop records nothing. Cook turns start `[Spec flow — COOK` (`is_cook`): they are rewritten
   turns, but they ask nobody, so the loop's "act, don't ask" send-back applies to them (its named files come from `request_of`, not the
   instructions, which name the spec and the findings' files).
+- **`/spec <request>` is `/cook` stopped before the approval** (`Goal::Spec`): no approval is recorded and no build turn runs; the
+  subcommands win only as `done`/`skip` alone or `use <one path>`, any other words are a request. `/cook` alone on a spec whose current
+  version already has a clean, complete review (`Stage::Reviewed`) approves it without reviewing again.
+- **`/loop` has no round limit, so its turns must never nest.** `continue_cook` / `continue_loop` queue the next turn in
+  `next_run_turns` and `process_and_wait_inner_with_attachments` runs it in a loop; calling the next turn from inside the last one
+  nested a future per turn and a `/loop` overflowed the worker's stack at ~75 rounds (the whole daemon aborts). A queued turn runs
+  only while a run is still registered, so a stop between two turns ends it. The round's answer is read from `last_dispatch_replies`
+  and removed. A folder an open, unapproved spec holds refuses `/loop` at the gateway (`held_by_open_spec`). Loop turns start
+  `[Loop — ROUND n]`: `is_rewritten` covers them (no composer directives, retries re-send the round) and `asks_nobody` keeps the
+  "act, don't ask" send-back on them as on cook turns.
 - **Prompt templates keep hints off heading lines.** e4b copied `## Options   (2-3 approaches…)` and turned every task into
   `### Tasks   (- [ ] T1) …`, so the spec had no checkboxes; hints are separate lines now (`templates_keep_hints_out_of_heading_lines`).
 

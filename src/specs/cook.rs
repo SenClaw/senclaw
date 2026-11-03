@@ -7,6 +7,10 @@
 //! so a schedule, a DAG or a tool that sends the same words gets a notice. The
 //! pool then asks [`next_step`] after every successful turn of a running chat:
 //! the daemon reviews and approves, the agent writes, fixes and builds.
+//!
+//! `/spec <request>` is the same run up to the approval ([`Goal::Spec`]): the
+//! spec is written, reviewed and fixed with no question, then left for the
+//! person to `/approve` (or `/cook`, which takes it on from there).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,7 +26,33 @@ pub const MAX_REVIEWS: usize = 3;
 const MAX_WRITES: usize = 2;
 
 pub const NOT_ARMED: &str = "/cook runs only from the person's own message, not from a schedule or a task.";
+pub const NOT_ARMED_SPEC: &str = "/spec <request> runs only from the person's own message, not from a schedule or a task.";
 const USAGE: &str = "Usage: /cook <idea> — write the spec, review, approve and build it with no questions · /cook alone takes the open spec to code.";
+
+/// Where a run ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Goal {
+    /// `/cook`: approve the spec and build it.
+    Build,
+    /// `/spec <request>`: stop once the spec has been reviewed; the person approves.
+    Spec,
+}
+
+impl Goal {
+    fn command(self) -> &'static str {
+        match self {
+            Goal::Build => "/cook",
+            Goal::Spec => "/spec",
+        }
+    }
+
+    fn mark(self) -> &'static str {
+        match self {
+            Goal::Build => "🍳",
+            Goal::Spec => "📝",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -44,6 +74,7 @@ struct Run {
     vietnamese: bool,
     /// The person's `/cook` message: every later turn quotes it, so its language is theirs.
     request: String,
+    goal: Goal,
 }
 
 static ARMED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -73,17 +104,24 @@ fn set(jid: &str, run: Run) {
     RUNS.lock().unwrap().insert(jid.to_string(), run);
 }
 
-/// The gateway's check of `/cook [idea]`: `None` arms the chat and lets the
-/// message go on to the agent; `Some` is the reply when it cannot run.
-pub fn check(args: &str, jid: &str, dir: Option<PathBuf>, store: &SpecStore) -> Option<String> {
+/// The gateway's check of `/cook [idea]` and `/spec <request>`: `None` arms
+/// the chat and lets the message go on to the agent; `Some` is the reply when
+/// it cannot run.
+pub fn check(args: &str, jid: &str, dir: Option<PathBuf>, store: &SpecStore, goal: Goal) -> Option<String> {
     let Some(dir) = dir else { return Some(NO_FOLDER.into()) };
     let open = store.find_root(&dir).filter(|(root, state)| !state.active.is_empty() && root.join(&state.active).exists());
     match (args.is_empty(), open) {
         (false, Some((_, state))) => {
-            return Some(format!(
-                "{} is still open. Run /cook alone to take it to code, or close it with /spec done.",
-                state.active
-            ))
+            return Some(match goal {
+                Goal::Build => format!(
+                    "{} is still open. Run /cook alone to take it to code, or close it with /spec done.",
+                    state.active
+                ),
+                Goal::Spec => format!(
+                    "{} is still open. /spec shows it, /cook takes it to code, /spec done closes it.",
+                    state.active
+                ),
+            })
         }
         (true, None) => return Some(USAGE.into()),
         _ => {}
@@ -103,6 +141,7 @@ pub enum Step {
 
 /// The turn the person's `/cook` becomes. With an idea it opens a new spec;
 /// alone it takes the open one from wherever it stands (a review may run first).
+/// `/spec <request>` always opens a new spec.
 pub async fn start(
     text: &str,
     idea: &str,
@@ -110,9 +149,10 @@ pub async fn start(
     dir: Option<PathBuf>,
     store: &SpecStore,
     model: &dyn LensModel,
+    goal: Goal,
 ) -> String {
     if !take_armed(jid) {
-        return notice(text, NOT_ARMED);
+        return notice(text, if goal == Goal::Spec { NOT_ARMED_SPEC } else { NOT_ARMED });
     }
     let Some(dir) = dir else { return notice(text, NO_FOLDER) };
     let vietnamese = crate::docs::has_vietnamese_diacritics(text);
@@ -131,8 +171,11 @@ pub async fn start(
             return notice(text, &format!("The spec could not be opened: {e}"));
         }
         let commands = crate::repo_map::commands::render(&root);
-        set(jid, Run { root, rel: rel.clone(), phase: Phase::Writing, reviews: 0, writes: 1, vietnamese, request: text.to_string() });
-        return write_prompt(text, &rel, &today.format("%Y-%m-%d").to_string(), commands.as_deref());
+        set(jid, Run { root, rel: rel.clone(), phase: Phase::Writing, reviews: 0, writes: 1, vietnamese, request: text.to_string(), goal });
+        return write_prompt(text, &rel, &today.format("%Y-%m-%d").to_string(), commands.as_deref(), goal);
+    }
+    if goal == Goal::Spec {
+        return notice(text, "/spec needs a request: /spec <what you want built>.");
     }
     let (root, rel) = match resolve_open(store, &dir, None) {
         Ok(found) => found,
@@ -140,10 +183,28 @@ pub async fn start(
     };
     let spec = std::fs::read_to_string(root.join(&rel)).unwrap_or_default();
     let entry = store.load(&root).and_then(|s| s.specs.get(&rel).cloned());
-    let run = Run { root, rel, phase: Phase::Writing, reviews: 0, writes: 0, vietnamese, request: text.to_string() };
-    if stage_of(Some(&spec), entry.as_ref()).0 == Stage::Approved {
+    let run = Run { root, rel, phase: Phase::Writing, reviews: 0, writes: 0, vietnamese, request: text.to_string(), goal };
+    let stage = stage_of(Some(&spec), entry.as_ref()).0;
+    if stage == Stage::Approved {
         set(jid, Run { phase: Phase::Building, ..run.clone() });
         return build_prompt(text, &run.rel, None);
+    }
+    if stage == Stage::Reviewed {
+        // Reviewed in this very version with nothing blocking (a `/spec` run, a
+        // `/review`): reviewing it again would only repeat the verdict.
+        return match try_approve(store, &run.root, "cook", false) {
+            Ok(approved) => {
+                tracing::info!("[specs] /cook {jid}: {approved}");
+                let note = if vietnamese {
+                    "🍳 Đã duyệt (review của bản này không còn blocker) — bắt đầu viết code."
+                } else {
+                    "🍳 Approved (this version's review has no blocker) — building now."
+                };
+                set(jid, Run { phase: Phase::Building, ..run.clone() });
+                format!("{}\nBegin your reply with this line, as it is:\n{note}", build_prompt(text, &run.rel, None))
+            }
+            Err(why) => notice(text, &why),
+        };
     }
     set(jid, run);
     match after_spec(jid, store, model).await {
@@ -181,21 +242,22 @@ async fn after_spec(jid: &str, store: &SpecStore, model: &dyn LensModel) -> Step
     let request = run.request.clone();
     let text = request.as_str();
     let say = |vi: String, en: String| if run.vietnamese { vi } else { en };
+    let (cmd, mark) = (run.goal.command(), run.goal.mark());
     loop {
         let spec = std::fs::read_to_string(run.root.join(&run.rel)).unwrap_or_default();
         if !has_detailed_plan(&spec) {
             if run.writes >= MAX_WRITES {
                 forget(jid);
                 return Step::Done(Some(say(
-                    format!("🍳 /cook dừng: {} vẫn chưa có \"## Detailed Implementation Plan\" sau {} lần viết. Viết tiếp bằng /draft, hoặc /cook lại.", run.rel, run.writes),
-                    format!("🍳 /cook stopped: {} still has no \"## Detailed Implementation Plan\" after {} tries. Continue with /draft, or /cook again.", run.rel, run.writes),
+                    format!("{mark} {cmd} dừng: {} vẫn chưa có \"## Detailed Implementation Plan\" sau {} lần viết. Viết tiếp bằng /draft, hoặc /cook lại.", run.rel, run.writes),
+                    format!("{mark} {cmd} stopped: {} still has no \"## Detailed Implementation Plan\" after {} tries. Continue with /draft, or /cook again.", run.rel, run.writes),
                 )));
             }
             run.writes += 1;
             run.phase = Phase::Writing;
             set(jid, run.clone());
             let commands = crate::repo_map::commands::render(&run.root);
-            return Step::Turn { note: None, prompt: complete_prompt(text, &run.rel, commands.as_deref()) };
+            return Step::Turn { note: None, prompt: complete_prompt(text, &run.rel, commands.as_deref(), run.goal) };
         }
         run.reviews += 1;
         let result = review::run(&run.root, &run.rel, &spec, model).await;
@@ -208,23 +270,46 @@ async fn after_spec(jid: &str, store: &SpecStore, model: &dyn LensModel) -> Step
         if let Err(e) = store.update(&run.root, |s| s.specs.entry(run.rel.clone()).or_default().review = Some(summary.clone())) {
             forget(jid);
             return Step::Done(Some(say(
-                format!("🍳 /cook dừng: không ghi được kết quả review {} ({e}).", run.rel),
-                format!("🍳 /cook stopped: the review of {} could not be recorded ({e}).", run.rel),
+                format!("{mark} {cmd} dừng: không ghi được kết quả review {} ({e}).", run.rel),
+                format!("{mark} {cmd} stopped: the review of {} could not be recorded ({e}).", run.rel),
             )));
         }
         let mut note = say(
             format!(
-                "🍳 /cook — review {}/{MAX_REVIEWS}: {} blocker, {} major, {} nit{}",
+                "{mark} {cmd} — review {}/{MAX_REVIEWS}: {} blocker, {} major, {} nit{}",
                 run.reviews, summary.blocker, summary.major, summary.nit,
                 if summary.complete { "" } else { " (chưa đủ 4 người duyệt)" }
             ),
             format!(
-                "🍳 /cook — review {}/{MAX_REVIEWS}: {} blocker, {} major, {} nit{}",
+                "{mark} {cmd} — review {}/{MAX_REVIEWS}: {} blocker, {} major, {} nit{}",
                 run.reviews, summary.blocker, summary.major, summary.nit,
                 if summary.complete { "" } else { " (incomplete)" }
             ),
         );
         let last = run.reviews >= MAX_REVIEWS;
+        if run.goal == Goal::Spec && (summary.clears_approval() || last) {
+            // The person approves: the run stops with the review that decides it.
+            forget(jid);
+            note.push('\n');
+            note.push_str(&if summary.clears_approval() {
+                say(
+                    format!("📝 /spec xong: {} đã qua review — /approve để duyệt, /cook để duyệt và viết code luôn.", run.rel),
+                    format!("📝 /spec ready: {} passed its review — /approve approves it, /cook approves and builds it.", run.rel),
+                )
+            } else {
+                say(
+                    format!(
+                        "📝 /spec dừng sau {MAX_REVIEWS} lần review: {} còn {} blocker — sửa rồi /review, hoặc /approve force, hoặc /cook để duyệt bắt buộc và viết code.",
+                        run.rel, summary.blocker
+                    ),
+                    format!(
+                        "📝 /spec stopped after {MAX_REVIEWS} reviews: {} still has {} blocker — fix it and /review, or /approve force, or /cook to approve by force and build.",
+                        run.rel, summary.blocker
+                    ),
+                )
+            });
+            return Step::Done(Some(note));
+        }
         if summary.clears_approval() || last {
             let force = !summary.clears_approval();
             match try_approve(store, &run.root, "cook", force) {
@@ -247,7 +332,7 @@ async fn after_spec(jid: &str, store: &SpecStore, model: &dyn LensModel) -> Step
                 Err(why) => {
                     forget(jid);
                     note.push('\n');
-                    note.push_str(&format!("🍳 /cook: {why}"));
+                    note.push_str(&format!("{mark} {cmd}: {why}"));
                     return Step::Done(Some(note));
                 }
             }
@@ -259,13 +344,24 @@ async fn after_spec(jid: &str, store: &SpecStore, model: &dyn LensModel) -> Step
         }
         run.phase = Phase::Fixing;
         set(jid, run.clone());
-        return Step::Turn { note: Some(note), prompt: fix_prompt(text, &run.rel, &result, run.reviews) };
+        return Step::Turn { note: Some(note), prompt: fix_prompt(text, &run.rel, &result, run.reviews, run.goal) };
     }
 }
 
 const NO_QUESTIONS: &str = "The person asked for a run with no questions: you write the spec, the daemon reviews and \
      approves it, then you build it. Never ask the person anything and never tell them to run a spec command; where a \
      choice is open, pick the simplest option that meets the request and write the decision down.\n";
+const NO_QUESTIONS_SPEC: &str = "The person asked for a spec with no questions: you write it, the daemon reviews it, you \
+     fix what the review finds; the person approves it afterwards. Code is not part of this run. Never ask the person \
+     anything and never tell them to run a spec command; where a choice is open, pick the simplest option that meets \
+     the request and write the decision down.\n";
+
+fn no_questions(goal: Goal) -> &'static str {
+    match goal {
+        Goal::Build => NO_QUESTIONS,
+        Goal::Spec => NO_QUESTIONS_SPEC,
+    }
+}
 
 fn spec_rules(rel: &str) -> String {
     format!(
@@ -290,32 +386,34 @@ fn template(date: &str) -> String {
     )
 }
 
-pub fn write_prompt(text: &str, rel: &str, date: &str, commands: Option<&str>) -> String {
+pub fn write_prompt(text: &str, rel: &str, date: &str, commands: Option<&str>, goal: Goal) -> String {
     let commands = commands.map(|c| format!("{}\n", c.trim())).unwrap_or_default();
     format!(
-        "{}{NO_QUESTIONS}Spec file for this request: {rel} (not written yet).\n{commands}Rules for this step:\n{}{}\
+        "{}{}Spec file for this request: {rel} (not written yet).\n{commands}Rules for this step:\n{}{}\
          Reply in the person's language.",
         header("COOK SPEC", text),
+        no_questions(goal),
         spec_rules(rel),
         template(date)
     )
 }
 
-fn complete_prompt(text: &str, rel: &str, commands: Option<&str>) -> String {
+fn complete_prompt(text: &str, rel: &str, commands: Option<&str>, goal: Goal) -> String {
     let commands = commands.map(|c| format!("{}\n", c.trim())).unwrap_or_default();
     format!(
-        "{}{NO_QUESTIONS}Spec file: {rel}. It has no \"## Detailed Implementation Plan\" yet: read it and turn it into \
+        "{}{}Spec file: {rel}. It has no \"## Detailed Implementation Plan\" yet: read it and turn it into \
          the full spec with the template below, keeping what it already says.\n{commands}Rules for this step:\n{}{}\
          Reply in the person's language.",
         header("COOK DRAFT", text),
+        no_questions(goal),
         spec_rules(rel),
         template("<today>")
     )
 }
 
-fn fix_prompt(text: &str, rel: &str, result: &review::Review, round: usize) -> String {
+fn fix_prompt(text: &str, rel: &str, result: &review::Review, round: usize, goal: Goal) -> String {
     format!(
-        "{}{NO_QUESTIONS}Four reviewers who never saw this conversation read {rel} (version {}, review {round} of \
+        "{}{}Four reviewers who never saw this conversation read {rel} (version {}, review {round} of \
          {MAX_REVIEWS}): Cảnh = zoom out, Kiểm = can it be built from this and does it match the code, Hiểu = a \
          newcomer's reading, Phản biện = critic.\n\
          Findings:\n{}\n\
@@ -329,6 +427,7 @@ fn fix_prompt(text: &str, rel: &str, result: &review::Review, round: usize) -> S
          - Then stop with the counts and what you changed; the daemon reviews the new version next.\n\
          Reply in the person's language.",
         header("COOK FIX", text),
+        no_questions(goal),
         &result.hash[..8.min(result.hash.len())],
         result.findings_for_prompt()
     )
@@ -361,6 +460,11 @@ fn build_prompt(text: &str, rel: &str, forced: Option<(usize, usize)>) -> String
 /// the loop's "act, don't ask" send-back applies to it.
 pub fn is_cook(prompt: &str) -> bool {
     prompt.starts_with("[Spec flow — COOK")
+}
+
+#[cfg(test)]
+pub(super) fn is_armed_for_test(jid: &str) -> bool {
+    ARMED.lock().unwrap().contains(jid)
 }
 
 #[cfg(test)]
@@ -419,17 +523,17 @@ mod tests {
     fn the_gateway_arms_only_a_command_that_can_run() {
         let e = env();
         let jid = "cook-test:gateway";
-        assert_eq!(check("x", jid, None, &e.store).as_deref(), Some(NO_FOLDER));
-        assert!(check("", jid, Some(e.root.clone()), &e.store).unwrap().starts_with("Usage: /cook"));
+        assert_eq!(check("x", jid, None, &e.store, Goal::Build).as_deref(), Some(NO_FOLDER));
+        assert!(check("", jid, Some(e.root.clone()), &e.store, Goal::Build).unwrap().starts_with("Usage: /cook"));
         assert!(!take_armed(jid));
-        assert!(check("add webhooks", jid, Some(e.root.clone()), &e.store).is_none());
+        assert!(check("add webhooks", jid, Some(e.root.clone()), &e.store, Goal::Build).is_none());
         assert!(take_armed(jid));
         // An open, written spec: a new idea waits; /cook alone takes it.
         let rel = "docs/designs/s.md";
         std::fs::write(e.root.join(rel), full_spec()).unwrap();
         e.store.update(&e.root, |s| open_spec(s, rel, "S")).unwrap();
-        assert!(check("other", jid, Some(e.root.clone()), &e.store).unwrap().contains("Run /cook alone"));
-        assert!(check("", jid, Some(e.root.clone()), &e.store).is_none());
+        assert!(check("other", jid, Some(e.root.clone()), &e.store, Goal::Build).unwrap().contains("Run /cook alone"));
+        assert!(check("", jid, Some(e.root.clone()), &e.store, Goal::Build).is_none());
         forget(jid);
     }
 
@@ -437,7 +541,7 @@ mod tests {
     async fn a_cook_nobody_typed_starts_nothing() {
         let e = env();
         let jid = "cook-test:unarmed";
-        let prompt = start("/cook add webhooks", "add webhooks", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        let prompt = start("/cook add webhooks", "add webhooks", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         assert!(prompt.contains("[Spec flow — NOTICE]") && prompt.contains(NOT_ARMED), "{prompt}");
         assert!(!is_running(jid) && e.store.find_root(&e.root).is_none());
     }
@@ -447,7 +551,7 @@ mod tests {
         let e = env();
         let jid = "cook-test:happy";
         arm(jid);
-        let prompt = start("/cook Thêm webhook", "Thêm webhook", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        let prompt = start("/cook Thêm webhook", "Thêm webhook", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         assert!(prompt.starts_with("[Spec flow — COOK SPEC]") && is_cook(&prompt), "{prompt}");
         assert!(prompt.contains("Never ask the person anything") && prompt.contains("<request>\n/cook Thêm webhook"));
         let rel = e.store.load(&e.root).unwrap().active;
@@ -474,7 +578,7 @@ mod tests {
         let e = env();
         let jid = "cook-test:blockers";
         arm(jid);
-        start("/cook add a thing", "add a thing", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        start("/cook add a thing", "add a thing", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         let rel = e.store.load(&e.root).unwrap().active;
         std::fs::write(e.root.join(&rel), full_spec()).unwrap();
         let blocker = || "BLOCKER: ## Goals :: goal is vague :: say what it does".to_string();
@@ -500,7 +604,7 @@ mod tests {
         let e = env();
         let jid = "cook-test:noplan";
         arm(jid);
-        start("/cook x", "x", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        start("/cook x", "x", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         let rel = e.store.load(&e.root).unwrap().active;
         std::fs::write(e.root.join(&rel), "# S\n## Goals\n* g\n").unwrap();
         let Step::Turn { note: None, prompt } = next_step(jid, &e.store, &clean()).await else { panic!("no draft turn") };
@@ -517,22 +621,92 @@ mod tests {
         let rel = "docs/designs/s.md";
         std::fs::write(e.root.join(rel), full_spec()).unwrap();
         e.store.update(&e.root, |s| open_spec(s, rel, "S")).unwrap();
-        assert!(check("", jid, Some(e.root.clone()), &e.store).is_none());
-        let prompt = start("/cook", "", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        assert!(check("", jid, Some(e.root.clone()), &e.store, Goal::Build).is_none());
+        let prompt = start("/cook", "", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         assert!(prompt.starts_with("[Spec flow — COOK BUILD]"), "{prompt}");
         assert!(prompt.contains("Begin your reply with this line") && prompt.contains("Approved — building now."));
         assert_eq!(root_of(jid), Some(e.root.clone()));
         // Already approved: straight to the build.
         forget(jid);
         arm(jid);
-        let prompt = start("/cook", "", jid, Some(e.root.clone()), &e.store, &clean()).await;
+        let prompt = start("/cook", "", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Build).await;
         assert!(prompt.starts_with("[Spec flow — COOK BUILD]") && !prompt.contains("Begin your reply"), "{prompt}");
+        forget(jid);
+    }
+
+    #[tokio::test]
+    async fn spec_writes_and_reviews_then_stops_before_the_approval() {
+        let e = env();
+        let jid = "cook-test:spec-only";
+        assert!(check("add webhooks", jid, Some(e.root.clone()), &e.store, Goal::Spec).is_none());
+        let prompt = start("/spec add webhooks", "add webhooks", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Spec).await;
+        assert!(prompt.starts_with("[Spec flow — COOK SPEC]") && is_cook(&prompt), "{prompt}");
+        assert!(prompt.contains("Code is not part of this run") && !prompt.contains("then you build it"), "{prompt}");
+        let rel = e.store.load(&e.root).unwrap().active;
+        std::fs::write(e.root.join(&rel), full_spec()).unwrap();
+        // A blocker sends the agent back to fix the spec, with the spec-only rules.
+        let lenses = Lenses(Mutex::new(vec!["BLOCKER: ## Goals :: goal is vague :: say what it does".into()]));
+        let Step::Turn { note, prompt } = next_step(jid, &e.store, &lenses).await else { panic!("no fix turn") };
+        assert!(note.unwrap().starts_with("📝 /spec — review 1/3: 1 blocker"));
+        assert!(prompt.starts_with("[Spec flow — COOK FIX]") && prompt.contains("Code is not part of this run"), "{prompt}");
+        // Clean: the run ends, the person approves.
+        let Step::Done(Some(note)) = next_step(jid, &e.store, &clean()).await else { panic!("did not stop") };
+        assert!(note.contains("review 2/3: 0 blocker") && note.contains("📝 /spec ready") && note.contains("/approve"), "{note}");
+        assert!(!is_running(jid));
+        assert!(e.store.load(&e.root).unwrap().specs[&rel].approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn spec_that_keeps_its_blockers_stops_after_the_last_review_unapproved() {
+        let e = env();
+        let jid = "cook-test:spec-blockers";
+        arm(jid);
+        start("/spec thêm webhook", "thêm webhook", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Spec).await;
+        let rel = e.store.load(&e.root).unwrap().active;
+        std::fs::write(e.root.join(&rel), full_spec()).unwrap();
+        let blocker = || Lenses(Mutex::new(vec!["BLOCKER: ## Goals :: goal is vague :: say what it does".into()]));
+        for _ in 1..MAX_REVIEWS {
+            assert!(matches!(next_step(jid, &e.store, &blocker()).await, Step::Turn { .. }));
+        }
+        let Step::Done(Some(note)) = next_step(jid, &e.store, &blocker()).await else { panic!("did not stop") };
+        assert!(note.contains("📝 /spec dừng sau 3 lần review") && note.contains("còn 1 blocker"), "{note}");
+        assert!(e.store.load(&e.root).unwrap().specs[&rel].approval.is_none());
+        // `/spec` with no request is the status command, never a run.
+        arm(jid);
+        let prompt = start("/spec", "", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Spec).await;
+        assert!(prompt.contains("[Spec flow — NOTICE]"), "{prompt}");
+        forget(jid);
+    }
+
+    #[tokio::test]
+    async fn cook_alone_after_a_clean_review_builds_without_reviewing_again() {
+        let e = env();
+        let jid = "cook-test:after-spec";
+        arm(jid);
+        start("/spec x", "x", jid, Some(e.root.clone()), &e.store, &clean(), Goal::Spec).await;
+        let rel = e.store.load(&e.root).unwrap().active;
+        std::fs::write(e.root.join(&rel), full_spec()).unwrap();
+        assert!(matches!(next_step(jid, &e.store, &clean()).await, Step::Done(Some(_))));
+        // Any lens call now would panic: none may run.
+        struct NoLens;
+        #[async_trait::async_trait]
+        impl LensModel for NoLens {
+            async fn ask(&self, _s: &str, _u: &str) -> Result<(String, bool), String> {
+                panic!("the spec was reviewed again")
+            }
+        }
+        arm(jid);
+        let prompt = start("/cook", "", jid, Some(e.root.clone()), &e.store, &NoLens, Goal::Build).await;
+        assert!(prompt.starts_with("[Spec flow — COOK BUILD]") && prompt.contains("this version's review has no blocker"), "{prompt}");
+        let approval = e.store.load(&e.root).unwrap().specs[&rel].approval.clone().unwrap();
+        assert!(approval.via == "cook" && !approval.forced);
+        assert_eq!(phase_of(jid), Some(Phase::Building));
         forget(jid);
     }
 
     #[test]
     fn cook_templates_keep_hints_out_of_heading_lines() {
-        let w = write_prompt("/cook x", "docs/designs/x.md", "2026-11-03", None);
+        let w = write_prompt("/cook x", "docs/designs/x.md", "2026-11-03", None, Goal::Build);
         for line in w.lines().filter(|l| l.starts_with("##")) {
             assert!(!line.contains('(') && !line.contains("- [ ]"), "hint inside a heading: {line}");
         }
