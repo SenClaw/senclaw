@@ -119,6 +119,32 @@ fn daemon_serve_sites_layer_auth_with_connect_info() {
     );
 }
 
+/// `localhost` is `127.0.0.1` and `[::1]`, and browsers try `[::1]` first. A
+/// serve site that listens on one of them alone leaves the other to any local
+/// process, whose pages then carry the console's `http://localhost:<port>`
+/// origin. Each serve site takes the other address too — before it serves, so
+/// no request is answered under a trust the bind is about to take back.
+#[test]
+fn daemon_serve_sites_also_hold_the_other_loopback_address() {
+    let lib = read("src/lib.rs");
+    assert_eq!(
+        lib.matches("loopback_companion::serve_companion(").count(),
+        2,
+        "the UI and WS serve sites in run_daemon must each call serve_companion"
+    );
+    let companion = lib.rfind("loopback_companion::serve_companion(").unwrap();
+    let ready = lib.find("http_ready_tx.send(true)").expect("UI ready signal present");
+    assert!(
+        companion < ready,
+        "the UI's companion bind must settle before the UI is announced ready"
+    );
+    let core = read("src/gateway/ui_server/core.rs");
+    assert!(
+        core.contains("loopback_companion::serve_companion("),
+        "start_ui_server must call serve_companion"
+    );
+}
+
 #[test]
 fn auth_defaults_to_loopback_and_open_paths_are_minimal() {
     let cfg = read("src/config.rs");

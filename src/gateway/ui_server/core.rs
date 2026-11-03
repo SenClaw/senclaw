@@ -1286,7 +1286,7 @@ pub async fn start_ui_server(state: Arc<UiState>, port: u16) -> Result<()> {
     crate::browser_agent::policy::set_own_ports(&[port, state.ws_port]);
     let api_auth = Arc::clone(&state.api_auth);
     let router = build_router(state).layer(axum::middleware::from_fn_with_state(
-        api_auth,
+        Arc::clone(&api_auth),
         super::auth::http_auth_mw,
     ));
     let addr = format!("{host}:{port}");
@@ -1294,6 +1294,14 @@ pub async fn start_ui_server(state: Arc<UiState>, port: u16) -> Result<()> {
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!("[UIServer] Web UI at http://{addr}");
+    // `[::1]` too, or whoever listens there owns `localhost:<port>`.
+    super::loopback_companion::serve_companion(
+        &listener,
+        router.clone(),
+        &api_auth.console_origins,
+        "Web UI",
+    )
+    .await;
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),

@@ -62,9 +62,26 @@ web-app bằng `npm run dev` thì đặt cho daemon thử nghiệm:
 SENCLAW_UI_DEV_ORIGINS=http://localhost:5173,http://127.0.0.1:5173 senclaw start
 ```
 
-Chưa chặn: một tiến trình trên máy nghe ở `[::1]:<cổng UI>` trong khi daemon chỉ
-giữ `127.0.0.1` — `localhost` khi đó trỏ tới tiến trình đó trước, và trang của nó
-mang origin của console.
+**Một tên chỉ được tin khi daemon giữ địa chỉ nó trỏ tới.** `localhost` là cả
+`127.0.0.1` lẫn `[::1]`, và trình duyệt thử `[::1]` trước. Nếu daemon chỉ nghe
+`127.0.0.1`, bất kỳ tiến trình nào trên máy (kể cả Bash sandbox của agent khi bật
+mạng — nó được phép listen) có thể nghe `[::1]:<cổng UI>`, và trang của nó mang
+origin `http://localhost:<cổng UI>` của console. Vì vậy với bind host `127.0.0.1`,
+`localhost` hay `0.0.0.0`, daemon nghe **thêm** `[::1]` trên cả cổng UI lẫn cổng WS
+(cùng router, cùng gate; `gateway::ui_server::loopback_companion`), và với `[::1]`
+thì nghe thêm `127.0.0.1`. Việc bind xong trước khi daemon trả lời request đầu tiên.
+
+| Bind `[::1]` (hoặc `127.0.0.1`) thêm | Kết quả |
+|---|---|
+| được | `localhost` / `[::1]` mở chính daemon, vẫn là console |
+| `AddrInUse` — đã có tiến trình khác nghe | log cảnh báo (kèm lệnh `lsof` để tìm nó); `localhost` và `[::1]` (hoặc `127.0.0.1`) **thôi** là console trên cổng đó — dùng `http://127.0.0.1:<cổng>` |
+| `AddrNotAvailable` / không có IPv6 | không ai nghe được địa chỉ đó, nên `localhost` vẫn được tin |
+| lỗi khác | coi như không giữ được (fail closed), log cảnh báo |
+
+Cổng WS bind thất bại hẳn thì cả ba tên trên cổng WS thôi là console.
+
+Chưa chặn: bind host là một địa chỉ LAN cụ thể (daemon không giữ tên loopback nào),
+và các origin trong `SENCLAW_UI_DEV_ORIGINS` (daemon không giữ cổng của dev server).
 
 - Chặn **DNS rebinding** và tên bí danh trỏ về 127.0.0.1 (`lvh.me`,
   `localhost.`, `[::ffff:127.0.0.1]`): trình duyệt gửi đúng tên đó trong

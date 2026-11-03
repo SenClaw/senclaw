@@ -1492,8 +1492,20 @@ Rules for Claude:
   One set feeds `local_request`, `restrictive_cors` and the app-token gate's
   `looks_like_daemon_ui`; do not add a second origin check beside it. Do not put
   5173 in the default list: it is Vite's default for every repo, trusted or not.
-  Not covered: a local process listening on `[::1]` at the UI port while the
-  daemon holds only `127.0.0.1` (`localhost` resolves to it first).
+- **A console name is trusted only while the daemon holds the address it
+  reaches.** `localhost` is `127.0.0.1` and `[::1]`, browsers try `[::1]` first,
+  and any local process (a sandboxed agent Bash with network on may listen) can
+  take whichever loopback address the daemon left free. So every serve site
+  (UI and WS in `run_daemon`, `start_ui_server`) calls
+  `loopback_companion::serve_companion` after its main bind and **before it
+  serves**: bind host `127.0.0.1`/`localhost`/`0.0.0.0` → also `[::1]`, `[::1]`
+  → also `127.0.0.1`, same router with `ConnectInfo`. `AddrInUse` (or any
+  unexpected error) → loud warning and `ConsoleOrigins::mark_not_held`, which
+  drops that literal and `localhost` for that port in every clone (CORS layer
+  included); `AddrNotAvailable`/`EAFNOSUPPORT` (no IPv6 loopback) keeps trust,
+  since nothing can listen there. A new serve site must do the same. Not
+  covered: a LAN-address bind host (the daemon holds no loopback name) and the
+  dev origins (the daemon never holds their ports).
 - **An unrecognised `SENCLAW_AUTH_MODE` falls back to `auto`, never `off`.**
 - **`/api/auth/mode` is gated.** It is the switch that turns the gate off;
   putting it in `OPEN_API_PATHS` hands it to anonymous remote clients.

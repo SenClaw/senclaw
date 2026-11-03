@@ -338,15 +338,26 @@ fn parse_origin(raw: &str) -> Option<OriginParts> {
 /// authority, and gave a sandboxed shell, which may listen on loopback but not
 /// dial it, a way back in through the user's own browser.
 ///
-/// Not covered: a local process listening on `[::1]` at the daemon's port
-/// while the daemon holds only `127.0.0.1`. `localhost` then resolves to that
-/// process first, and its pages carry a trusted origin.
+/// A name is trusted only while the daemon holds what it reaches. `localhost`
+/// is both `127.0.0.1` and `[::1]`, and browsers try `[::1]` first, so the
+/// daemon listens on the second loopback address as well
+/// ([`super::loopback_companion`]). When a local process got there first, the
+/// names that may reach it stop counting for that port ([`Self::mark_not_held`])
+/// and the console is `http://127.0.0.1:<port>` alone.
+///
+/// Not covered: a bind host that is neither loopback nor `0.0.0.0` (a LAN
+/// address), where the daemon holds no loopback name at all, and the dev
+/// servers in `SENCLAW_UI_DEV_ORIGINS`, whose ports the daemon never holds.
 #[derive(Debug, Clone, Default)]
 pub struct ConsoleOrigins {
     /// The daemon's own UI and WS gateway ports.
     own_ports: Vec<u16>,
     /// `SENCLAW_UI_DEV_ORIGINS`, parsed; loopback origins only.
     dev: Vec<OriginParts>,
+    /// `(port, console host)` pairs that may reach another process, recorded
+    /// once binding shows the daemon does not hold that address. Shared by
+    /// every clone: the CORS layer and the gate are built before the binds.
+    not_held: Arc<RwLock<Vec<(u16, &'static str)>>>,
 }
 
 impl ConsoleOrigins {
@@ -368,7 +379,24 @@ impl ConsoleOrigins {
                 ),
             }
         }
-        Self { own_ports: own_ports.to_vec(), dev }
+        Self { own_ports: own_ports.to_vec(), dev, not_held: Arc::default() }
+    }
+
+    /// Record that the daemon does not listen on `ip` at `port`, so another
+    /// local process may: the names a browser reaches `ip` by — its literal
+    /// and `localhost` — are no longer the console on that port.
+    pub fn mark_not_held(&self, port: u16, ip: IpAddr) {
+        let literal = match ip {
+            IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST => "127.0.0.1",
+            IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::LOCALHOST => "[::1]",
+            _ => return,
+        };
+        let mut not_held = self.not_held.write().unwrap_or_else(|p| p.into_inner());
+        for host in [literal, "localhost"] {
+            if !not_held.contains(&(port, host)) {
+                not_held.push((port, host));
+            }
+        }
     }
 
     /// Whether a page of `origin` (an `Origin` header, or a `Referer`) is the
@@ -380,8 +408,14 @@ impl ConsoleOrigins {
         // not one of its own.
         let own = o.scheme == "http"
             && self.own_ports.contains(&o.port)
-            && CONSOLE_HOSTS.contains(&o.host.as_str());
+            && CONSOLE_HOSTS.contains(&o.host.as_str())
+            && !self.reaches_another_process(o.port, &o.host);
         own || self.dev.contains(&o)
+    }
+
+    fn reaches_another_process(&self, port: u16, host: &str) -> bool {
+        let not_held = self.not_held.read().unwrap_or_else(|p| p.into_inner());
+        not_held.iter().any(|&(p, h)| p == port && h == host)
     }
 }
 
@@ -955,6 +989,27 @@ mod tests {
         }
         assert!(ConsoleOrigins::new(&[80], &[]).trusts("http://localhost"), "default port");
         assert!(!ConsoleOrigins::default().trusts("http://127.0.0.1:18788"));
+    }
+
+    /// An address the daemon does not hold takes its names with it, on that
+    /// port only, in every clone (the CORS layer holds one built earlier).
+    #[test]
+    fn an_address_not_held_is_not_the_console() {
+        let o = ConsoleOrigins::new(&[18788, 18789], &["http://localhost:5173".into()]);
+        let cors_copy = o.clone();
+        o.mark_not_held(18788, "::1".parse().unwrap());
+        for no in ["http://localhost:18788", "http://[::1]:18788"] {
+            assert!(!cors_copy.trusts(no), "{no}");
+        }
+        for yes in ["http://127.0.0.1:18788", "http://localhost:18789", "http://[::1]:18789", "http://localhost:5173"] {
+            assert!(cors_copy.trusts(yes), "{yes}");
+        }
+        o.mark_not_held(18789, "127.0.0.1".parse().unwrap());
+        assert!(!o.trusts("http://127.0.0.1:18789"));
+        assert!(!o.trusts("http://localhost:18789"));
+        assert!(o.trusts("http://[::1]:18789"));
+        o.mark_not_held(18789, "192.168.1.5".parse().unwrap());
+        assert!(o.trusts("http://[::1]:18789"), "not a console name: nothing to drop");
     }
 
     /// The leak this module exists to stop, end to end through the real
