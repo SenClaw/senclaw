@@ -43,6 +43,7 @@ use axum::{
 
 use crate::apps::token::{self, TokenMode, HEADER_API_VERSION, HEADER_APP_TOKEN, MIN_API_VERSION};
 
+use super::auth::ConsoleOrigins;
 use super::core::UiState;
 
 /// The app a request proved it is, attached to the request for handlers that
@@ -167,30 +168,23 @@ pub fn presented_token(headers: &HeaderMap, query: Option<&str>) -> Option<Strin
 /// Whether this looks like the daemon's own Web UI rather than an app process.
 ///
 /// A same-origin `fetch` from the SPA carries `Sec-Fetch-Site` (every browser
-/// since 2020 sets it and page JS cannot forge it); the desktop shell and the
-/// Vite dev server carry a loopback `Origin`; a remote operator carries the
-/// daemon session cookie. An HTTP client in an app process carries none of
-/// them unless it goes out of its way — which is exactly the "hostile app"
-/// case the module docs put out of scope.
-pub fn looks_like_daemon_ui(headers: &HeaderMap) -> bool {
+/// since 2020 sets it and page JS cannot forge it); the desktop shell and an
+/// allowlisted dev server carry one of the console's `Origin`s; a remote
+/// operator carries the daemon session cookie. An HTTP client in an app
+/// process carries none of them unless it goes out of its way — which is
+/// exactly the "hostile app" case the module docs put out of scope.
+pub fn looks_like_daemon_ui(headers: &HeaderMap, origins: &ConsoleOrigins) -> bool {
     if headers.contains_key("sec-fetch-site") {
         return true;
     }
-    if headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(super::auth::origin_is_loopback)
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if headers
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .map(super::auth::origin_is_loopback)
-        .unwrap_or(false)
-    {
-        return true;
+    for name in [header::ORIGIN, header::REFERER] {
+        if headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| origins.trusts(v))
+        {
+            return true;
+        }
     }
     // The cookie minted by POST /api/auth/login — a remote operator's browser
     // after the token handshake.
@@ -362,7 +356,8 @@ pub async fn app_auth_mw(State(s): State<Arc<UiState>>, req: Request, next: Next
         s.config.space_app_token_mode_from_env,
     );
     let is_ui =
-        req.extensions().get::<TrustedOperator>().is_some() || looks_like_daemon_ui(req.headers());
+        req.extensions().get::<TrustedOperator>().is_some()
+            || looks_like_daemon_ui(req.headers(), &s.api_auth.console_origins);
     match decide(
         mode,
         &app_id,
@@ -526,32 +521,19 @@ mod tests {
 
     #[test]
     fn browser_requests_are_recognised_as_the_daemon_ui() {
-        assert!(looks_like_daemon_ui(&headers(&[(
-            "sec-fetch-site",
-            "same-origin"
-        )])));
-        assert!(looks_like_daemon_ui(&headers(&[(
-            "origin",
-            "http://127.0.0.1:18788"
-        )])));
-        assert!(looks_like_daemon_ui(&headers(&[(
-            "referer",
-            "http://localhost:5173/apps"
-        )])));
-        assert!(looks_like_daemon_ui(&headers(&[(
-            "cookie",
-            "senclaw_token=abc; other=1"
-        )])));
+        let origins = ConsoleOrigins::new(&[18788, 18789], &["http://localhost:5173".into()]);
+        let ui = |pairs: &[(&str, &str)]| looks_like_daemon_ui(&headers(pairs), &origins);
+        assert!(ui(&[("sec-fetch-site", "same-origin")]));
+        assert!(ui(&[("origin", "http://127.0.0.1:18788")]));
+        assert!(ui(&[("referer", "http://localhost:5173/apps")]), "allowlisted dev server");
+        assert!(ui(&[("cookie", "senclaw_token=abc; other=1")]));
         // A bare server-side HTTP client — what an app's SDK looks like.
-        assert!(!looks_like_daemon_ui(&headers(&[(
-            "accept",
-            "application/json"
-        )])));
+        assert!(!ui(&[("accept", "application/json")]));
         // A LAN page is not the daemon's UI.
-        assert!(!looks_like_daemon_ui(&headers(&[(
-            "origin",
-            "http://192.168.1.20:3000"
-        )])));
+        assert!(!ui(&[("origin", "http://192.168.1.20:3000")]));
+        // Nor is another server on this machine.
+        assert!(!ui(&[("origin", "http://127.0.0.1:3000")]));
+        assert!(!ui(&[("referer", "http://localhost:4870/")]));
     }
 
     /// Two apps exist: `alpha` holds `sca_aaa…`, `beta` holds `sca_bbb…`.

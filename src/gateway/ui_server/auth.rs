@@ -6,6 +6,9 @@
 //! network, so **non-loopback peers must present the API token**. Loopback
 //! peers stay exempt — the bundled desktop app, Space Apps calling back into
 //! the daemon, and same-machine tooling keep working with zero configuration.
+//! A browser page on this machine gets that exemption only when it is the
+//! console itself — the daemon's own UI/gateway port, or a dev server named in
+//! `SENCLAW_UI_DEV_ORIGINS` ([`ConsoleOrigins`]) — never any loopback port.
 //!
 //! That exemption is *wrong* for one common deployment: a TLS-terminating
 //! reverse proxy on the same host. Every Internet client then arrives from
@@ -211,6 +214,9 @@ pub struct ApiAuth {
     /// Backs the live override in `router_state`. `None` (tests, the relay
     /// bridge) means the environment alone decides.
     pub db: Option<Arc<crate::db::Db>>,
+    /// Browser origins that count as the console for local trust, CORS and
+    /// the Space-App UI check.
+    pub console_origins: ConsoleOrigins,
 }
 
 impl ApiAuth {
@@ -225,6 +231,7 @@ impl ApiAuth {
             token_path: None,
             cookie_secure: None,
             db: None,
+            console_origins: ConsoleOrigins::default(),
         }
     }
 
@@ -270,21 +277,146 @@ pub fn is_loopback_host(host: &str) -> bool {
     h.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-/// True when an `Origin` header value (`scheme://host[:port]`) points at a
-/// loopback host. Non-URL origins (`null`, garbage) are rejected.
-pub fn origin_is_loopback(origin: &str) -> bool {
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"));
-    let Some(rest) = rest else { return false };
-    let host_port = rest.split('/').next().unwrap_or("");
-    // `[::1]:5173` — the port separator is the last ':' *after* any ']'.
-    let host = if let Some(end) = host_port.rfind(']') {
-        &host_port[..=end]
-    } else {
-        host_port.split(':').next().unwrap_or("")
+/// The names local clients reach the daemon by. Exact names rather than all of
+/// `127.0.0.0/8`: nothing of SenClaw's is served from `127.0.0.2`, and on
+/// Linux another process can listen there on the daemon's own port number.
+const CONSOLE_HOSTS: &[&str] = &["127.0.0.1", "localhost", "[::1]"];
+
+/// An origin taken apart: lowercased scheme and host, the scheme's default
+/// port filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginParts {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+/// Parse `scheme://host[:port]`. A trailing path is ignored so a `Referer`
+/// parses too. `None` for anything but http(s), for userinfo (an `Origin`
+/// never has one), and for `null` or garbage.
+fn parse_origin(raw: &str) -> Option<OriginParts> {
+    let (scheme, rest) = raw.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
     };
-    is_loopback_host(host)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    // `[::1]:5173` — the port separator is the ':' *after* the ']'.
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        (&authority[..=end], &authority[end + 1..])
+    } else {
+        match authority.find(':') {
+            Some(i) => (&authority[..i], &authority[i..]),
+            None => (authority, ""),
+        }
+    };
+    let port = match port {
+        "" => default_port,
+        p => p.strip_prefix(':')?.parse().ok()?,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(OriginParts { scheme, host: host.to_ascii_lowercase(), port })
+}
+
+/// The browser origins that may act as the console on this machine's trust:
+/// pages the daemon serves itself — its UI and WS gateway ports under a
+/// loopback name — plus the local dev servers named in
+/// `SENCLAW_UI_DEV_ORIGINS`.
+///
+/// Every other loopback port belongs to somebody else: a dev server started
+/// from an untrusted repo, or wherever a remote page redirects the Browser
+/// pane. Trusting all of loopback let such a page read `/api/llm-config`
+/// (cleartext provider keys) and drive the WS gateway with the console's
+/// authority, and gave a sandboxed shell, which may listen on loopback but not
+/// dial it, a way back in through the user's own browser.
+///
+/// A name is trusted only while the daemon holds what it reaches. `localhost`
+/// is both `127.0.0.1` and `[::1]`, and browsers try `[::1]` first, so the
+/// daemon listens on the second loopback address as well
+/// ([`super::loopback_companion`]). When a local process got there first, the
+/// names that may reach it stop counting for that port ([`Self::mark_not_held`])
+/// and the console is `http://127.0.0.1:<port>` alone.
+///
+/// Not covered: a bind host that is neither loopback nor `0.0.0.0` (a LAN
+/// address), where the daemon holds no loopback name at all, and the dev
+/// servers in `SENCLAW_UI_DEV_ORIGINS`, whose ports the daemon never holds.
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleOrigins {
+    /// The daemon's own UI and WS gateway ports.
+    own_ports: Vec<u16>,
+    /// `SENCLAW_UI_DEV_ORIGINS`, parsed; loopback origins only.
+    dev: Vec<OriginParts>,
+    /// `(port, console host)` pairs that may reach another process, recorded
+    /// once binding shows the daemon does not hold that address. Shared by
+    /// every clone: the CORS layer and the gate are built before the binds.
+    not_held: Arc<RwLock<Vec<(u16, &'static str)>>>,
+}
+
+impl ConsoleOrigins {
+    /// `own_ports` are the UI and gateway ports. A `dev_origins` entry that is
+    /// not an http(s) origin on a loopback host is dropped with a warning:
+    /// another site must present the token, like any remote client.
+    pub fn new(own_ports: &[u16], dev_origins: &[String]) -> Self {
+        let mut dev = Vec::new();
+        for raw in dev_origins {
+            match parse_origin(raw) {
+                Some(o) if is_loopback_host(&o.host) => {
+                    if !dev.contains(&o) {
+                        dev.push(o);
+                    }
+                }
+                _ => tracing::warn!(
+                    "[Auth] ignoring SENCLAW_UI_DEV_ORIGINS entry {raw:?} — expected an \
+                     http(s) origin on this machine, e.g. http://localhost:5173"
+                ),
+            }
+        }
+        Self { own_ports: own_ports.to_vec(), dev, not_held: Arc::default() }
+    }
+
+    /// Record that the daemon does not listen on `ip` at `port`, so another
+    /// local process may: the names a browser reaches `ip` by — its literal
+    /// and `localhost` — are no longer the console on that port.
+    pub fn mark_not_held(&self, port: u16, ip: IpAddr) {
+        let literal = match ip {
+            IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST => "127.0.0.1",
+            IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::LOCALHOST => "[::1]",
+            _ => return,
+        };
+        let mut not_held = self.not_held.write().unwrap_or_else(|p| p.into_inner());
+        for host in [literal, "localhost"] {
+            if !not_held.contains(&(port, host)) {
+                not_held.push((port, host));
+            }
+        }
+    }
+
+    /// Whether a page of `origin` (an `Origin` header, or a `Referer`) is the
+    /// console. Exact match: `http://localhost:5173` in the allowlist does not
+    /// let `http://127.0.0.1:5173` in.
+    pub fn trusts(&self, origin: &str) -> bool {
+        let Some(o) = parse_origin(origin) else { return false };
+        // The daemon serves plain HTTP only, so an https page on its port is
+        // not one of its own.
+        let own = o.scheme == "http"
+            && self.own_ports.contains(&o.port)
+            && CONSOLE_HOSTS.contains(&o.host.as_str())
+            && !self.reaches_another_process(o.port, &o.host);
+        own || self.dev.contains(&o)
+    }
+
+    fn reaches_another_process(&self, port: u16, host: &str) -> bool {
+        let not_held = self.not_held.read().unwrap_or_else(|p| p.into_inner());
+        not_held.iter().any(|&(p, h)| p == port && h == host)
+    }
 }
 
 /// The host a request names (`Host`, else the URI authority), port removed.
@@ -305,7 +437,7 @@ fn request_host(req: &Request) -> Option<String> {
 
 /// Whether a request may ride the trust given to this machine (no token in
 /// `auto`): it names this machine the way local clients do, and no web page
-/// of another site sent it.
+/// but the console's own sent it.
 ///
 /// A browser on this machine reaching the daemon under another name — DNS
 /// rebinding, `lvh.me`, `localhost.` — sends that name as `Host`, and pages
@@ -313,10 +445,11 @@ fn request_host(req: &Request) -> Option<String> {
 /// `127.0.0.1` sends its own `Origin`, and nothing like CORS stands between a
 /// page and a WebSocket: without this, any page in any browser here — the
 /// agent's own included — could open the gateway and answer permission
-/// prompts. Native clients (the desktop app, CLI, MCP servers, Space Apps
-/// over reqwest/undici) send no `Origin`; a request with no `Host` is not
-/// from a browser.
-fn local_request(req: &Request) -> bool {
+/// prompts. "Another site" includes another port of this machine
+/// ([`ConsoleOrigins`]). Native clients (the desktop app, CLI, MCP servers,
+/// Space Apps over reqwest/undici) send no `Origin`; a request with no `Host`
+/// is not from a browser.
+fn local_request(auth: &ApiAuth, req: &Request) -> bool {
     if request_host(req).is_some_and(|h| !is_loopback_host(&h)) {
         return false;
     }
@@ -327,7 +460,7 @@ fn local_request(req: &Request) -> bool {
         // Only the extension channels, which check the extension id and pair it.
         return req.uri().path().starts_with("/browser");
     }
-    origin_is_loopback(origin)
+    auth.console_origins.trusts(origin)
 }
 
 // ===== Token resolution =====
@@ -444,7 +577,7 @@ pub fn authorize(auth: &ApiAuth, peer: Option<SocketAddr>, req: &Request) -> boo
     if mode == AuthMode::Off {
         return true;
     }
-    let local = local_request(req);
+    let local = local_request(auth, req);
     if !ApiAuth::mode_requires(mode, auth.bind_is_loopback) && local {
         return true;
     }
@@ -683,14 +816,15 @@ pub async fn auth_mode_put(
 
 /// Replacement for the old `CorsLayer::permissive()` (ACAO `*`), which let
 /// any web page the user visited read API responses off the loopback daemon —
-/// including cleartext provider keys from `/api/llm-config`. Only loopback
-/// origins (the Vite dev server, local tooling) may now read cross-origin
-/// responses; the served UI itself is same-origin and needs no CORS at all.
-pub fn restrictive_cors() -> tower_http::cors::CorsLayer {
+/// including cleartext provider keys from `/api/llm-config`. Only the
+/// console's origins ([`ConsoleOrigins`]: the daemon's own ports and the
+/// allowlisted dev servers) may read cross-origin responses; the served UI
+/// itself is same-origin and needs no CORS at all.
+pub fn restrictive_cors(origins: ConsoleOrigins) -> tower_http::cors::CorsLayer {
     use axum::http::HeaderName;
     tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| {
-            origin.to_str().map(origin_is_loopback).unwrap_or(false)
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(move |origin, _| {
+            origin.to_str().map(|o| origins.trusts(o)).unwrap_or(false)
         }))
         .allow_methods(tower_http::cors::Any)
         .allow_headers([
@@ -727,6 +861,7 @@ mod tests {
             token_path: None,
             cookie_secure: None,
             db: None,
+            console_origins: ConsoleOrigins::new(&[18788, 18789], &[]),
         }
     }
 
@@ -741,6 +876,7 @@ mod tests {
             token_path: None,
             cookie_secure: None,
             db: None,
+            console_origins: ConsoleOrigins::new(&[18788, 18789], &[]),
         }
     }
 
@@ -774,7 +910,8 @@ mod tests {
         let ok = |uri: &str, headers: &[(&str, &str)]| authorize(&auth, peer, &built(uri, headers));
         assert!(ok("/api/config", &[("host", "127.0.0.1:18788")]));
         assert!(ok("/api/config", &[("host", "localhost:18788"), ("origin", "http://localhost:18788")]));
-        assert!(ok("/api/config", &[("host", "[::1]:18788"), ("origin", "http://127.0.0.1:5173")]), "the dev server");
+        assert!(ok("/api/config", &[("host", "127.0.0.1:18789"), ("origin", "http://127.0.0.1:18788")]), "the console dialing its gateway");
+        assert!(!ok("/api/config", &[("host", "[::1]:18788"), ("origin", "http://127.0.0.1:5173")]), "another server on this machine");
         assert!(ok("/api/config", &[]), "no Host: not a browser");
         for host in ["lvh.me:18788", "localhost.:18788", "[::ffff:127.0.0.1]:18788", "evil.test:18788"] {
             assert!(!ok("/api/llm-config", &[("host", host)]), "{host} rode the local trust");
@@ -805,17 +942,215 @@ mod tests {
     }
 
     #[test]
-    fn loopback_origins() {
-        assert!(origin_is_loopback("http://127.0.0.1:5173"));
-        assert!(origin_is_loopback("http://localhost:18788"));
-        assert!(origin_is_loopback("http://localhost"));
-        assert!(origin_is_loopback("https://[::1]:8443"));
-        assert!(!origin_is_loopback("http://192.168.1.7:5173"));
-        assert!(!origin_is_loopback("https://evil.example"));
-        assert!(!origin_is_loopback("null"));
-        assert!(!origin_is_loopback("file://x"));
-        // Loopback host as a *subdomain* of a public domain must not pass.
-        assert!(!origin_is_loopback("http://localhost.evil.example"));
+    fn origins_parse_into_scheme_host_and_port() {
+        let p = |raw: &str| parse_origin(raw).map(|o| (o.scheme, o.host, o.port));
+        assert_eq!(p("HTTP://[::1]:5173/x"), Some(("http".into(), "[::1]".into(), 5173)));
+        assert_eq!(p("http://LocalHost"), Some(("http".into(), "localhost".into(), 80)));
+        assert_eq!(p("https://127.0.0.1?q"), Some(("https".into(), "127.0.0.1".into(), 443)));
+        for bad in ["null", "", "file://x", "ws://localhost:1", "http://", "http://localhost:", "http://[::1", "http://a@127.0.0.1"] {
+            assert_eq!(p(bad), None, "{bad}");
+        }
+    }
+
+    /// The console is the daemon's own two ports under a local name, plus the
+    /// dev servers named in `SENCLAW_UI_DEV_ORIGINS` — never any other server
+    /// on this machine.
+    #[test]
+    fn console_origins_are_the_daemons_own_ports_and_the_allowlist() {
+        let o = ConsoleOrigins::new(
+            &[18788, 18789],
+            &["http://localhost:5173/".into(), "https://evil.example".into(), "junk".into()],
+        );
+        for yes in [
+            "http://127.0.0.1:18788",
+            "http://localhost:18788",
+            "http://LOCALHOST:18789",
+            "http://[::1]:18788",
+            "http://127.0.0.1:18788/settings?tab=1",
+            "http://localhost:5173",
+        ] {
+            assert!(o.trusts(yes), "{yes} should be the console");
+        }
+        for no in [
+            "http://127.0.0.1:5173",  // the allowlist is exact
+            "http://localhost:3000",  // another server on this machine
+            "http://127.0.0.2:18788", // not a name the daemon is served under
+            "https://127.0.0.1:18788", // the daemon speaks plain HTTP
+            "https://evil.example",   // dropped: not on this machine
+            "http://192.168.1.7:18788",
+            "http://localhost.evil.example:18788",
+            "http://127.0.0.1:18788@evil.example",
+            "http://evil.example/?next=http://127.0.0.1:18788",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+            "null",
+            "",
+        ] {
+            assert!(!o.trusts(no), "{no} rode the console's trust");
+        }
+        assert!(ConsoleOrigins::new(&[80], &[]).trusts("http://localhost"), "default port");
+        assert!(!ConsoleOrigins::default().trusts("http://127.0.0.1:18788"));
+    }
+
+    /// An address the daemon does not hold takes its names with it, on that
+    /// port only, in every clone (the CORS layer holds one built earlier).
+    #[test]
+    fn an_address_not_held_is_not_the_console() {
+        let o = ConsoleOrigins::new(&[18788, 18789], &["http://localhost:5173".into()]);
+        let cors_copy = o.clone();
+        o.mark_not_held(18788, "::1".parse().unwrap());
+        for no in ["http://localhost:18788", "http://[::1]:18788"] {
+            assert!(!cors_copy.trusts(no), "{no}");
+        }
+        for yes in ["http://127.0.0.1:18788", "http://localhost:18789", "http://[::1]:18789", "http://localhost:5173"] {
+            assert!(cors_copy.trusts(yes), "{yes}");
+        }
+        o.mark_not_held(18789, "127.0.0.1".parse().unwrap());
+        assert!(!o.trusts("http://127.0.0.1:18789"));
+        assert!(!o.trusts("http://localhost:18789"));
+        assert!(o.trusts("http://[::1]:18789"));
+        o.mark_not_held(18789, "192.168.1.5".parse().unwrap());
+        assert!(o.trusts("http://[::1]:18789"), "not a console name: nothing to drop");
+    }
+
+    /// The leak this module exists to stop, end to end through the real
+    /// handler: a page on another loopback port asking for provider keys.
+    #[tokio::test]
+    async fn llm_config_answers_only_the_consoles_own_origins() {
+        use axum::{middleware::from_fn_with_state, routing::get, Router};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::from_env();
+        cfg.paths.global_config_path = dir.path().join("config.json");
+        crate::gateway::group_manager::save_llm_config(
+            &cfg.paths.global_config_path,
+            &crate::gateway::group_manager::LlmConfig {
+                id: "openai".into(),
+                api_key: "sk-test-secret".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let app = |dev: &[&str]| {
+            let auth = Arc::new(ApiAuth {
+                console_origins: ConsoleOrigins::new(
+                    &[18788, 18789],
+                    &dev.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
+                ),
+                ..local_auto()
+            });
+            let state = Arc::new(super::super::core::UiState {
+                config: Arc::new(cfg.clone()),
+                db: None,
+                group_manager: None,
+                wiki_manager: None,
+                persona_registry: None,
+                agent_api: None,
+                mcp_manager: None,
+                marketplace_manager: None,
+                workbench_bridge: None,
+                dispatch_bridge: None,
+                space_mcp_launcher: None,
+                workflow_service: None,
+                virtual_worker_pool: None,
+                background_scheduler: None,
+                agent_states: None,
+                usage_recorder: None,
+                checkpoints: None,
+                runtime_manager: None,
+                ws_port: 18789,
+                ws_token: String::new(),
+                api_auth: Arc::clone(&auth),
+            });
+            // Layered as `start_ui_server` does: CORS inside, the gate outside.
+            Router::new()
+                .route("/api/llm-config", get(super::super::llm_config::llm_config_list))
+                .layer(restrictive_cors(auth.console_origins.clone()))
+                .with_state(state)
+                .layer(from_fn_with_state(auth, http_auth_mw))
+        };
+        let call = |app: Router, headers: &[(&str, &str)]| {
+            let mut r = built("/api/llm-config", headers);
+            r.extensions_mut().insert(ConnectInfo(local_peer().unwrap()));
+            async move {
+                let res = app.oneshot(r).await.unwrap();
+                let status = res.status();
+                let acao = res
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|v| v.to_str().unwrap().to_string());
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                (status, acao, String::from_utf8_lossy(&body).contains("sk-test-secret"))
+            }
+        };
+        let host = ("host", "127.0.0.1:18788");
+
+        let (st, _, leaked) = call(app(&[]), &[host, ("origin", "http://127.0.0.1:18788")]).await;
+        assert_eq!((st, leaked), (StatusCode::OK, true), "the console itself");
+        let (st, _, _) = call(app(&[]), &[host, ("origin", "http://localhost:18788")]).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(app(&[]), &[host]).await;
+        assert_eq!(st, StatusCode::OK, "CLI / curl / native clients send no Origin");
+
+        for foreign in ["http://127.0.0.1:5173", "http://localhost:3000", "http://[::1]:8080"] {
+            let (st, acao, leaked) = call(app(&[]), &[host, ("origin", foreign)]).await;
+            assert_eq!((st, acao, leaked), (StatusCode::UNAUTHORIZED, None, false), "{foreign}");
+        }
+        // The token still works from anywhere, but CORS lets no foreign page read it.
+        let with_token = [host, ("origin", "http://127.0.0.1:5173"), ("authorization", "Bearer tok")];
+        let (st, acao, _) = call(app(&[]), &with_token).await;
+        assert_eq!((st, acao), (StatusCode::OK, None));
+
+        // A developer's Vite server, once named.
+        let dev = app(&["http://localhost:5173"]);
+        let (st, acao, leaked) = call(dev.clone(), &[host, ("origin", "http://localhost:5173")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(acao.as_deref(), Some("http://localhost:5173"));
+        assert!(leaked);
+        let (st, _, _) = call(dev, &[host, ("origin", "http://127.0.0.1:5173")]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "the allowlist is exact");
+    }
+
+    /// The WS gateway has no CORS in front of it, so the upgrade gate is the
+    /// whole defence. Real socket, real client, the Origin a browser sends.
+    #[tokio::test]
+    async fn ws_upgrade_answers_only_the_consoles_own_origins() {
+        use axum::{extract::ws::WebSocketUpgrade, middleware::from_fn_with_state, routing::get, Router};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth = Arc::new(ApiAuth {
+            // The UI on 18788, this gateway on whatever port the OS gave it.
+            console_origins: ConsoleOrigins::new(&[18788, addr.port()], &["http://localhost:5173".into()]),
+            ..local_auto()
+        });
+        let app = Router::new()
+            .route("/", get(|ws: WebSocketUpgrade| async move { ws.on_upgrade(|_| async {}) }))
+            .layer(from_fn_with_state(auth, ws_auth_mw));
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        let dial = move |origin: Option<&'static str>| async move {
+            let mut req = format!("ws://{addr}/").into_client_request().unwrap();
+            if let Some(o) = origin {
+                req.headers_mut().insert("origin", o.parse().unwrap());
+            }
+            match tokio_tungstenite::connect_async(req).await {
+                Ok(_) => 101,
+                Err(WsError::Http(res)) => res.status().as_u16(),
+                Err(e) => panic!("{origin:?}: {e}"),
+            }
+        };
+        assert_eq!(dial(Some("http://127.0.0.1:18788")).await, 101, "the console at the UI port");
+        assert_eq!(dial(Some("http://localhost:18788")).await, 101);
+        assert_eq!(dial(None).await, 101, "native clients send no Origin");
+        assert_eq!(dial(Some("http://localhost:5173")).await, 101, "allowlisted dev server");
+        assert_eq!(dial(Some("http://127.0.0.1:5173")).await, 401, "another server on this machine");
+        assert_eq!(dial(Some("http://localhost:3000")).await, 401);
+        assert_eq!(dial(Some("https://evil.example")).await, 401);
     }
 
     #[test]
@@ -1037,6 +1372,7 @@ mod tests {
             token_path: None,
             cookie_secure: None,
             db: Some(Arc::clone(&db)),
+            console_origins: ConsoleOrigins::default(),
         };
         assert_eq!(auth.effective_mode(), (AuthMode::Auto, ModeSource::Env));
         assert!(!auth.required());

@@ -37,6 +37,7 @@ mod memory_facts;
 mod projects;
 mod kits;
 pub(crate) mod llm_config;
+pub(crate) mod loopback_companion;
 mod lsp;
 mod marketplace;
 pub mod openapi;

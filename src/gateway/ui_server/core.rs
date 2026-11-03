@@ -1247,11 +1247,13 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .fallback(get(move |uri: axum::http::Uri| {
             spa_fallback(dist_dir.clone(), uri)
         }))
-        // Loopback-origin allowlist. The old `CorsLayer::permissive()` here
+        // Console-origin allowlist. The old `CorsLayer::permissive()` here
         // (ACAO `*`) let any web page the user visited read API responses off
         // the loopback daemon — /api/llm-config serves cleartext provider
         // keys. See auth::restrictive_cors.
-        .layer(super::auth::restrictive_cors())
+        .layer(super::auth::restrictive_cors(
+            state.api_auth.console_origins.clone(),
+        ))
         // Per-app access tokens: an app may only act on its own
         // /api/space/apps/<id>/… . Layered here rather than at the serve site
         // so the relay bridge — which reuses this router — is scoped too.
@@ -1284,7 +1286,7 @@ pub async fn start_ui_server(state: Arc<UiState>, port: u16) -> Result<()> {
     crate::browser_agent::policy::set_own_ports(&[port, state.ws_port]);
     let api_auth = Arc::clone(&state.api_auth);
     let router = build_router(state).layer(axum::middleware::from_fn_with_state(
-        api_auth,
+        Arc::clone(&api_auth),
         super::auth::http_auth_mw,
     ));
     let addr = format!("{host}:{port}");
@@ -1292,6 +1294,14 @@ pub async fn start_ui_server(state: Arc<UiState>, port: u16) -> Result<()> {
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!("[UIServer] Web UI at http://{addr}");
+    // `[::1]` too, or whoever listens there owns `localhost:<port>`.
+    super::loopback_companion::serve_companion(
+        &listener,
+        router.clone(),
+        &api_auth.console_origins,
+        "Web UI",
+    )
+    .await;
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),

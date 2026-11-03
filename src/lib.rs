@@ -2504,6 +2504,14 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
             token_path: Some(senclaw_dir.join("api_token")),
             cookie_secure: cfg.ui_server.cookie_secure,
             db: Some(Arc::clone(&db)),
+            // Pages that may act as the console: the daemon's own two ports,
+            // and the dev servers the developer named — never any loopback
+            // port (a dev server from an untrusted repo, or wherever a remote
+            // page redirects the Browser pane).
+            console_origins: gateway::ui_server::auth::ConsoleOrigins::new(
+                &[cfg.ui_server.port, cfg.ws_port],
+                &cfg.ui_server.dev_origins,
+            ),
         };
         let (mode, _) = auth.effective_mode();
         if auth.required() {
@@ -3191,23 +3199,38 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
         let ws_port = cfg.ws_port;
         let ws_addr = format!("{ui_bind_host}:{ws_port}");
         tracing::info!("[SenClaw] WebSocket gateway at ws://{ws_addr}");
-        tokio::spawn(async move {
-            let listener = match tokio::net::TcpListener::bind(&ws_addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!("[SenClaw] WS bind {ws_addr}: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = axum::serve(
-                listener,
-                ws_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!("[SenClaw] WS server error: {e}");
+        // Bound here rather than in the serve task so the console's trust in
+        // this port's names is settled before the UI server answers anyone.
+        match tokio::net::TcpListener::bind(&ws_addr).await {
+            Ok(listener) => {
+                // `[::1]` too, or whoever listens there owns `localhost:<ws port>`.
+                gateway::ui_server::loopback_companion::serve_companion(
+                    &listener,
+                    ws_router.clone(),
+                    &api_auth.console_origins,
+                    "WebSocket gateway",
+                )
+                .await;
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(
+                        listener,
+                        ws_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await
+                    {
+                        tracing::error!("[SenClaw] WS server error: {e}");
+                    }
+                });
             }
-        });
+            Err(e) => {
+                tracing::error!("[SenClaw] WS bind {ws_addr}: {e}");
+                // Whoever holds the port serves pages under its names.
+                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+                for ip in [IpAddr::from(Ipv4Addr::LOCALHOST), IpAddr::from(Ipv6Addr::LOCALHOST)] {
+                    api_auth.console_origins.mark_not_held(ws_port, ip);
+                }
+            }
+        }
         gw
     };
 
@@ -3543,6 +3566,15 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
             .await
             .with_context(|| format!("bind {http_addr}"))?;
         tracing::info!("[SenClaw] Web UI at http://{http_addr}");
+        // `[::1]` too, or whoever listens there owns `localhost:<ui port>`.
+        // Before anything is answered, so no request rides a trust this takes back.
+        gateway::ui_server::loopback_companion::serve_companion(
+            &listener,
+            ui_router.clone(),
+            &api_auth.console_origins,
+            "Web UI",
+        )
+        .await;
         // The bound listener already queues connections, so a boot task can
         // dial it before `axum::serve` below starts accepting.
         let _ = http_ready_tx.send(true);

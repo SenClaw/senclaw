@@ -477,6 +477,7 @@ mod tests {
     use crate::gateway::ui_server::app_auth::{
         decide, looks_like_daemon_ui, presented_token, Decision,
     };
+    use crate::gateway::ui_server::auth::ConsoleOrigins;
     use axum::{
         extract::{Path, State},
         http::{HeaderMap, StatusCode, Uri},
@@ -506,7 +507,7 @@ mod tests {
             "/bridge",
             presented.as_deref(),
             |t| token::resolve(&g.db, t),
-            looks_like_daemon_ui(&headers),
+            looks_like_daemon_ui(&headers, &ConsoleOrigins::default()),
         );
         match verdict {
             Decision::Allow(_) => {
