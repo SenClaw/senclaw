@@ -75,12 +75,15 @@ pub(super) fn remove_group_from_config(config_path: &Path, jid: &str) {
 /// Reserved jid prefixes for dynamic, DB-only chat sessions that are created at
 /// runtime (not via config.json) and must never be deleted by config
 /// reconciliation: recurring schedules, cowork teams, web chat sessions, and
-/// virtual agents.
+/// virtual agents. `app:` chats are made by a Connect channel when a phone
+/// writes, one per sender and session, and the sessions of one channel share a
+/// folder: treated as config-managed, a restart deleted all but one of them.
 fn is_dynamic_system_jid(jid: &str) -> bool {
     jid.starts_with("schedule:")
         || jid.starts_with("cowork:")
         || jid.starts_with("web:")
         || jid.starts_with("virtual:")
+        || jid.starts_with("app:")
 }
 
 pub fn sync_groups_from_config(
@@ -106,7 +109,12 @@ pub fn sync_groups_from_config(
         // silently update zero rows.
         if let Ok(all) = db.list_groups() {
             for conflict in all.iter().filter(|g| {
-                g.folder == entry.folder && g.jid != entry.jid && !is_dynamic_system_jid(&g.jid)
+                // "main" is the shared default folder, never a conflict (the
+                // removal sweep below spares it for the same reason).
+                g.folder == entry.folder
+                    && g.folder != "main"
+                    && g.jid != entry.jid
+                    && !is_dynamic_system_jid(&g.jid)
             }) {
                 let _ = db.delete_group(&conflict.jid);
             }
@@ -387,6 +395,49 @@ mod tests {
         // Config-managed channel groups are NOT dynamic — they may be reconciled.
         assert!(!is_dynamic_system_jid("tg:group:12345"));
         assert!(!is_dynamic_system_jid("feishu:oc_abc"));
-        assert!(!is_dynamic_system_jid("app:ch_x:user:y"));
+        assert!(is_dynamic_system_jid("app:ch_x:user:y"));
+        assert!(is_dynamic_system_jid("app:ch_x:user:y:s-81f473e8"));
+    }
+    #[test]
+    fn a_restart_keeps_phone_chats_and_chats_in_the_shared_main_folder() {
+        use crate::db::Db;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = sample_config(tmp.path());
+        // The real install's shape: web chats in "main" and two Connect
+        // channels whose chats share the "app-mobile-app" folder in config.json.
+        std::fs::write(
+            &config.paths.global_config_path,
+            r#"{"groups":[
+                {"jid":"web:main:a","folder":"main","name":"A"},
+                {"jid":"app:ch_1:user:mobile-app","folder":"app-mobile-app","name":"P1"},
+                {"jid":"app:ch_2:user:mobile-app","folder":"app-mobile-app","name":"P2"}
+            ]}"#,
+        )
+        .unwrap();
+        let db = Db::open_in_memory(&config).unwrap();
+        let mut phone = sample_session("app:ch_3:user:mobile-app", None);
+        phone.folder = "main".into();
+        db.upsert_group(&phone).unwrap();
+        let mut session = phone.clone();
+        session.jid = "app:ch_3:user:mobile-app:s-81f473e8".into();
+        db.upsert_group(&session).unwrap();
+        let mut tg = phone.clone();
+        tg.jid = "tg:group:7".into();
+        db.upsert_group(&tg).unwrap();
+
+        let gm = super::GroupManager::new();
+        super::sync_groups_from_config(&db, &gm, &config);
+
+        for jid in [
+            "app:ch_1:user:mobile-app",
+            "app:ch_2:user:mobile-app",
+            "app:ch_3:user:mobile-app",
+            "app:ch_3:user:mobile-app:s-81f473e8",
+            "tg:group:7",
+            "web:main:a",
+        ] {
+            assert!(db.get_group(jid).unwrap().is_some(), "{jid} was deleted");
+        }
     }
 }
