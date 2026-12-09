@@ -898,6 +898,126 @@ async fn send_app_session_list(
     let _ = app.send_control(CTRL_SESSION_LIST_RESP, json).await;
 }
 
+/// Build an `AppChannel` from a DB channel's credentials and wire its control
+/// handlers. `None` when the credentials are incomplete or the key does not
+/// decode. The caller connects it.
+fn build_app_channel(
+    creds: &serde_json::Value,
+    db_channel_id: i64,
+    db: Arc<db::Db>,
+    gm: Arc<gateway::group_manager::GroupManager>,
+    cfg: Arc<config::Config>,
+    api_bridge: Arc<gateway::ui_server::ApiBridgeState>,
+    agent_pool_cell: Arc<std::sync::OnceLock<Arc<agent::agent_pool::AgentPool>>>,
+) -> Option<Arc<channels::app::AppChannel>> {
+    let hub_url = creds["hubUrl"].as_str().unwrap_or("http://localhost:50051");
+    let channel_id = creds["channelId"].as_str().unwrap_or("");
+    let enc_key_b64 = creds["encryptionKey"].as_str().unwrap_or("");
+    let access_token = creds["accessToken"].as_str().unwrap_or("");
+    if channel_id.is_empty() || enc_key_b64.is_empty() || access_token.is_empty() {
+        return None;
+    }
+    let key = util::crypto::Crypto::new_from_b64(enc_key_b64)
+        .ok()?
+        .get_key();
+    let app = Arc::new(channels::app::AppChannel::new(
+        hub_url.to_string(),
+        channel_id.to_string(),
+        access_token.to_string(),
+        key,
+    ));
+    wire_app_channel_controls(
+        &app,
+        db,
+        gm,
+        cfg,
+        db_channel_id,
+        api_bridge,
+        agent_pool_cell,
+    );
+    Some(app)
+}
+
+/// What a mobile channel added at runtime needs to be wired like one loaded at
+/// startup: control handlers, the inbound router, the outbound channel list and
+/// the event forwarder's list.
+#[derive(Clone)]
+struct HotAppChannels {
+    db: Arc<db::Db>,
+    gm: Arc<gateway::group_manager::GroupManager>,
+    cfg: Arc<config::Config>,
+    api_bridge: Arc<gateway::ui_server::ApiBridgeState>,
+    agent_pool_cell: Arc<std::sync::OnceLock<Arc<agent::agent_pool::AgentPool>>>,
+    router: Arc<gateway::message_router::MessageRouter>,
+    channels: Arc<tokio::sync::Mutex<Vec<Box<dyn Channel>>>>,
+    app_channels: Arc<std::sync::RwLock<Vec<Arc<channels::app::AppChannel>>>>,
+    /// Two quick changes must not both add the same channel.
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl HotAppChannels {
+    /// Connect every `app`/`senclaw` DB channel whose channel id is not
+    /// running yet. Removed or edited channels keep their old connection until
+    /// a restart, as before.
+    async fn connect_new(&self) {
+        let _one_at_a_time = self.busy.lock().await;
+        let records = match self.db.list_channels() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("[SenClaw] Channel change: could not list channels: {e}");
+                return;
+            }
+        };
+        let running: std::collections::HashSet<String> = self
+            .app_channels
+            .read()
+            .map(|l| l.iter().map(|a| a.channel_id().to_string()).collect())
+            .unwrap_or_default();
+        for rec in records {
+            if rec.platform_type != "app" && rec.platform_type != "senclaw" {
+                continue;
+            }
+            let creds: serde_json::Value =
+                serde_json::from_str(&rec.credentials_json).unwrap_or_default();
+            let cid = creds["channelId"].as_str().unwrap_or("");
+            if cid.is_empty() || running.contains(cid) {
+                continue;
+            }
+            let Some(app) = build_app_channel(
+                &creds,
+                rec.id,
+                Arc::clone(&self.db),
+                Arc::clone(&self.gm),
+                Arc::clone(&self.cfg),
+                Arc::clone(&self.api_bridge),
+                Arc::clone(&self.agent_pool_cell),
+            ) else {
+                tracing::warn!(
+                    "[SenClaw] AppChannel id={} has incomplete credentials; not connected",
+                    rec.id
+                );
+                continue;
+            };
+            let router = Arc::clone(&self.router);
+            app.on_message(Box::new(move |msg| {
+                let r = Arc::clone(&router);
+                tokio::spawn(async move {
+                    r.handle_incoming(msg).await;
+                });
+            }));
+            if let Ok(mut list) = self.app_channels.write() {
+                list.push(Arc::clone(&app));
+            }
+            self.channels.lock().await.push(Box::new(Arc::clone(&app)));
+            channels::app::AppChannel::connect_nonblocking(Arc::clone(&app));
+            tracing::info!(
+                "[SenClaw] AppChannel id={} ({cid}) added while running (relay in background)",
+                rec.id
+            );
+        }
+    }
+}
+
 /// Wire AGENT_LIST_REQ / AGENT_SELECT / HISTORY_REQ handlers onto an AppChannel.
 /// Called before `connect()` so the handler is in place when the first control
 /// frame arrives.
@@ -1733,41 +1853,22 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
                         }
                     }
                     "app" | "senclaw" => {
-                        let hub_url = creds["hubUrl"].as_str().unwrap_or("http://localhost:50051");
-                        let channel_id = creds["channelId"].as_str().unwrap_or("");
-                        let enc_key_b64 = creds["encryptionKey"].as_str().unwrap_or("");
-                        let access_token = creds["accessToken"].as_str().unwrap_or("");
-                        if !channel_id.is_empty()
-                            && !enc_key_b64.is_empty()
-                            && !access_token.is_empty()
-                        {
-                            if let Ok(crypto) = util::crypto::Crypto::new_from_b64(enc_key_b64) {
-                                let key = crypto.get_key();
-                                let app_arc = Arc::new(channels::app::AppChannel::new(
-                                    hub_url.to_string(),
-                                    channel_id.to_string(),
-                                    access_token.to_string(),
-                                    key,
-                                ));
-                                wire_app_channel_controls(
-                                    &app_arc,
-                                    Arc::clone(&db),
-                                    Arc::clone(&gm),
-                                    Arc::new(cfg.clone()),
-                                    ch_record.id,
-                                    Arc::clone(&api_bridge),
-                                    Arc::clone(&app_agent_pool_cell),
-                                );
-                                channels::app::AppChannel::connect_nonblocking(Arc::clone(
-                                    &app_arc,
-                                ));
-                                tracing::info!(
-                                    "[SenClaw] AppChannel from DB (id={}) registered (relay in background)",
-                                    ch_record.id
-                                );
-                                app_channels.push(Arc::clone(&app_arc));
-                                channels.push(Box::new(Arc::clone(&app_arc)));
-                            }
+                        if let Some(app_arc) = build_app_channel(
+                            &creds,
+                            ch_record.id,
+                            Arc::clone(&db),
+                            Arc::clone(&gm),
+                            Arc::new(cfg.clone()),
+                            Arc::clone(&api_bridge),
+                            Arc::clone(&app_agent_pool_cell),
+                        ) {
+                            channels::app::AppChannel::connect_nonblocking(Arc::clone(&app_arc));
+                            tracing::info!(
+                                "[SenClaw] AppChannel from DB (id={}) registered (relay in background)",
+                                ch_record.id
+                            );
+                            app_channels.push(Arc::clone(&app_arc));
+                            channels.push(Box::new(Arc::clone(&app_arc)));
                         }
                     }
                     _ => {
@@ -2566,9 +2667,12 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
         // Forward `app:*` chat events (tool executions, agent state, …) to mobile
         // relay clients as CTRL_API_EVENT frames. `agent:reply`/`incoming` are
         // skipped — those already reach the app over the encrypted chat path.
-        if !app_channels.is_empty() {
+        // The list is shared with the hot-add below: a mobile channel paired
+        // while the daemon runs must get these events too.
+        let app_channels = Arc::new(std::sync::RwLock::new(app_channels));
+        {
             use channels::app::CTRL_API_EVENT;
-            let app_chs = app_channels.clone();
+            let app_chs = Arc::clone(&app_channels);
             gw.set_app_event_sink(Arc::new(move |chat_jid: String, msg: serde_json::Value| {
                 let topic = msg
                     .get("type")
@@ -2578,21 +2682,46 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
                 if topic.is_empty() || topic == "agent:reply" || topic == "incoming" {
                     return;
                 }
-                for app in &app_chs {
-                    if app.owns_jid(&chat_jid) {
-                        let app = Arc::clone(app);
-                        let meta = serde_json::json!({ "topic": topic, "data": msg }).to_string();
-                        tokio::spawn(async move {
-                            let _ = app.send_control(CTRL_API_EVENT, meta).await;
-                        });
-                        break;
-                    }
+                let owner = app_chs
+                    .read()
+                    .ok()
+                    .and_then(|list| list.iter().find(|a| a.owns_jid(&chat_jid)).cloned());
+                if let Some(app) = owner {
+                    let meta = serde_json::json!({ "topic": topic, "data": msg }).to_string();
+                    tokio::spawn(async move {
+                        let _ = app.send_control(CTRL_API_EVENT, meta).await;
+                    });
                 }
             }));
             tracing::info!(
                 "[SenClaw] App-channel event forwarder wired ({} channel(s))",
-                app_channels.len()
+                app_channels.read().map(|l| l.len()).unwrap_or(0)
             );
+        }
+
+        // A mobile channel registered while the daemon runs (Settings → Channels
+        // → mobile app, which shows the pairing QR) used to stay disconnected
+        // until the next restart: the phone reached the hub and heard nothing.
+        // Connect every DB app channel not already running, wired exactly as at
+        // startup.
+        {
+            let hot = HotAppChannels {
+                db: Arc::clone(&db),
+                gm: Arc::clone(&gm),
+                cfg: Arc::new(cfg.clone()),
+                api_bridge: Arc::clone(&api_bridge),
+                agent_pool_cell: Arc::clone(&app_agent_pool_cell),
+                router: Arc::clone(&message_router),
+                channels: Arc::clone(&channels),
+                app_channels: Arc::clone(&app_channels),
+                busy: Arc::new(tokio::sync::Mutex::new(())),
+            };
+            cm.set_on_changed(Box::new(move || {
+                let hot = hot.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move { hot.connect_new().await });
+                }
+            }));
         }
 
         // Wire MessageRouter → WebSocket gateway for real-time incoming messages.
