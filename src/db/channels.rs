@@ -57,6 +57,31 @@ impl super::Db {
     pub fn delete_channel(&self, id: i64) -> Result<()> {
         self.with_conn(|c| {
             c.execute("DELETE FROM channels WHERE id = ?1", params![id])?;
+            c.execute("DELETE FROM channel_policies WHERE channel_id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// The stored policy JSON of a channel; `None` for a channel paired
+    /// before policies existed.
+    pub fn get_channel_policy(&self, channel_id: i64) -> Result<Option<String>> {
+        self.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT policy_json FROM channel_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+    }
+
+    pub fn set_channel_policy(&self, channel_id: i64, policy_json: &str, now: &str) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO channel_policies (channel_id, policy_json, updated_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(channel_id) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at",
+                params![channel_id, policy_json, now],
+            )?;
             Ok(())
         })
     }

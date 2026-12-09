@@ -89,7 +89,13 @@ pub struct AppChannel {
     /// from a sender are filed under their active session's group; absence =
     /// the default single-session jid `app:<cid>:user:<sender>`.
     active_sessions: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    /// Whether a chat message from this device may start a turn (its
+    /// channel's policy). Unset lets every message through.
+    message_gate: Arc<RwLock<Option<MessageGate>>>,
 }
+
+/// Answers "may this device send chat messages right now".
+pub type MessageGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl AppChannel {
     pub fn new(
@@ -109,7 +115,13 @@ impl AppChannel {
             client: Mutex::new(None),
             connected: AtomicBool::new(false),
             active_sessions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            message_gate: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Install the check every inbound chat message passes first.
+    pub fn set_message_gate(&self, gate: MessageGate) {
+        *self.message_gate.write().unwrap() = Some(gate);
     }
 
     /// The relay channel id string used to build `app:<cid>:user:<sender>` jids.
@@ -178,6 +190,7 @@ impl AppChannel {
         let handlers = Arc::clone(&this.handlers);
         let control_handler = Arc::clone(&this.control_handler);
         let active_sessions = Arc::clone(&this.active_sessions);
+        let message_gate = Arc::clone(&this.message_gate);
         let cid = channel_id.clone();
 
         let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(100);
@@ -217,6 +230,14 @@ impl AppChannel {
                             &tag_b64,
                         ) {
                             Ok(text) => {
+                                let gate = message_gate.read().unwrap().clone();
+                                if gate.is_some_and(|g| !g()) {
+                                    warn!(
+                                        "[AppChannel] Dropped a message from {}: this channel may not chat",
+                                        msg.sender_id
+                                    );
+                                    continue;
+                                }
                                 info!("[AppChannel] Decrypted from {}: {}", msg.sender_id, text);
                                 // File under the sender's active session (multi-session);
                                 // falls back to the default single-session jid.

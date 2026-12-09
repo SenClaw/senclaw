@@ -146,6 +146,31 @@ impl super::Db {
         })
     }
 
+    /// Tool executions strictly newer than `after_ms` (epoch ms), oldest →
+    /// newest, keeping the newest `limit` — the same window rule as
+    /// [`Db::get_group_messages_after_ms`], so a relay client can merge both
+    /// lists under one sync cursor. Each row carries its parsed `ms`.
+    pub fn get_tool_executions_after_ms(
+        &self,
+        chat_jid: &str,
+        after_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<(StoredToolExecution, i64)>> {
+        let mut out: Vec<(StoredToolExecution, i64)> = self
+            .get_tool_executions(chat_jid, None)?
+            .into_iter()
+            .filter_map(|t| {
+                let ms = super::messages::parse_message_ts_ms(&t.timestamp)?;
+                (ms > after_ms).then_some((t, ms))
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        if out.len() > limit as usize {
+            out.drain(..out.len() - limit as usize);
+        }
+        Ok(out)
+    }
+
     /// Wipe all tool executions for a chat (used when its group_messages
     /// history is cleared).
     pub fn delete_tool_executions_for_jid(&self, chat_jid: &str) -> Result<usize> {
@@ -334,5 +359,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fresh, "Find the working directory");
+    }
+
+    #[test]
+    fn after_ms_returns_only_newer_rows_and_keeps_the_newest() {
+        let cfg = Config::from_env();
+        let db = Db::open_in_memory(&cfg).expect("open db");
+        let jid = "app:ch:user:mobile-app";
+        for (i, ts) in [
+            "2026-05-19T10:00:00Z",
+            "2026-05-19T10:00:01Z",
+            "2026-05-19T10:00:02Z",
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.insert_tool_execution(
+                jid,
+                "main",
+                "Bash",
+                &format!("t{i}"),
+                "",
+                "",
+                "{}",
+                true,
+                ts,
+                500,
+            )
+            .unwrap();
+        }
+        let first = chrono::DateTime::parse_from_rfc3339("2026-05-19T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let rows = db.get_tool_executions_after_ms(jid, first, 10).unwrap();
+        let titles: Vec<_> = rows.iter().map(|(t, _)| t.title.as_str()).collect();
+        assert_eq!(titles, ["t1", "t2"]);
+        let newest = db.get_tool_executions_after_ms(jid, -1, 1).unwrap();
+        assert_eq!(newest[0].0.title, "t2");
     }
 }

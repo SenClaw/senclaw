@@ -2005,11 +2005,15 @@ impl AgentPool {
             // How far this chat may run before it asks. The engine applies it
             // only where a checkpoint can undo what it does; read per turn so a
             // flip in Settings → Agent behavior takes effect on the next message.
-            self.core_api.set_autonomy(
-                jid,
-                crate::gateway::group_manager::get_code_autonomy(path),
-                group.group_type == "code",
-            );
+            // A chat from a paired phone runs no further than its level allows.
+            let mut autonomy = crate::gateway::group_manager::get_code_autonomy(path);
+            if jid.starts_with("app:") {
+                let db = self.db.lock().unwrap().clone();
+                if let Some(p) = db.and_then(|d| crate::channels::policy::for_app_jid(&d, jid)) {
+                    autonomy = p.cap_autonomy(autonomy);
+                }
+            }
+            self.core_api.set_autonomy(jid, autonomy, group.group_type == "code");
             // Design before code: what the spec gate holds this chat to this turn.
             self.core_api.set_spec_flow(
                 jid,

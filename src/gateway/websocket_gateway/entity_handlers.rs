@@ -104,12 +104,22 @@ pub(crate) async fn handle_register_channel(
     }
     let credentials = msg["credentials"].clone();
     let now = local_iso_string_now();
+    // `policy` (a whole policy) or `preset` (one of its names) from the
+    // pairing dialog; neither means the standard level.
+    let policy = serde_json::from_value::<crate::channels::policy::ChannelPolicy>(msg["policy"].clone())
+        .ok()
+        .or_else(|| {
+            serde_json::from_value::<crate::channels::policy::Preset>(msg["preset"].clone())
+                .ok()
+                .map(crate::channels::policy::ChannelPolicy::preset)
+        });
     match state.channel_manager.create(
         &state.db,
         platform_type,
         name,
         &credentials.to_string(),
         &now,
+        policy,
     ) {
         Ok(ch) => {
             let wire = to_channel_info(&ch);

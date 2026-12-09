@@ -570,6 +570,23 @@ async fn run_single_tool(
         input
     };
 
+    // A chat from a paired phone runs only the tools its channel's level
+    // grants, before any permission layer (an approval card would let the
+    // phone grant itself what its level withholds).
+    if let Some(refusal) = crate::channels::policy::tool_refusal(ctx.chat_jid, &tool_name) {
+        tracing::info!(
+            "[RunTools] channel policy refused agent={} tool={} id={}",
+            ctx.agent_id,
+            tool_name,
+            tool_id
+        );
+        return vec![ContentBlock::ToolResult {
+            tool_use_id: tool_id,
+            content: refusal,
+            is_error: true,
+        }];
+    }
+
     // Spec flow: a folder with an open spec takes no change until a person
     // approved the design and this chat read it. Before the permission layer,
     // so no autonomy level, skip flag or PrePermission hook steps around it.

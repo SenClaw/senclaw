@@ -1437,6 +1437,17 @@ Rules for Claude:
 Full record, including the three details that made the old behaviour worse than
 it sounds, and the silent-send trap: [docs/telegram-pairing.md](docs/telegram-pairing.md).
 
+## Connect channel permissions (`src/channels/policy.rs`)
+
+A paired Connect phone has a level per channel (`channel_policies`); the relay bridge, the control handler and `run_single_tool` check it. Guide: [docs/connect-channel-permissions.md](docs/connect-channel-permissions.md).
+
+Rules for Claude:
+
+- **`classify` fails closed**: an `/api` path it does not name needs `admin:other` (full only). A new route prefix goes into `classify`, or `every_documented_route_is_classified` fails.
+- **Never call `build_router(...).oneshot` for a relay request outside `relay_bridge::dispatch`**: it is the only place the policy, the chat check and key hiding run. `TrustedOperator` is set there only after the policy allowed the call.
+- **The tool check runs before the permission layer**, so an approval card answered on the phone cannot grant what the level withholds.
+- **No row means legacy full access, not none** (channels paired before levels). A row that does not parse grants chat only.
+
 ## Daemon network binding & API token
 
 The daemon's own surface (UI HTTP 18788 + WS gateway 18789) binds `127.0.0.1`

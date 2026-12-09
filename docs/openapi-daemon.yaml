@@ -1062,6 +1062,126 @@ paths:
       - browser
       x-handler: proxy_browser
       x-untyped: true
+  /api/channels/policies:
+    get:
+      operationId: get_api_channels_policies
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Policies list
+      tags:
+      - channels
+      x-handler: policies_list
+      x-untyped: true
+  /api/channels/{id}/activity:
+    get:
+      operationId: get_api_channels_id_activity
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Activity list
+      tags:
+      - channels
+      x-handler: activity_list
+      x-untyped: true
+  /api/channels/{id}/grant:
+    post:
+      operationId: post_api_channels_id_grant
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: false
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Grant
+      tags:
+      - channels
+      x-handler: grant
+      x-untyped: true
+  /api/channels/{id}/policy:
+    get:
+      operationId: get_api_channels_id_policy
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Policy get
+      tags:
+      - channels
+      x-handler: policy_get
+      x-untyped: true
+    put:
+      operationId: put_api_channels_id_policy
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: false
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Policy put
+      tags:
+      - channels
+      x-handler: policy_put
+      x-untyped: true
   /api/chat/files:
     get:
       operationId: get_api_chat_files
@@ -1386,6 +1506,35 @@ paths:
       tags:
       - chats
       x-handler: checkpoint_restore
+      x-untyped: true
+  /api/chats/{jid}/message:
+    post:
+      operationId: post_api_chats_jid_message
+      parameters:
+      - in: path
+        name: jid
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: false
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: Success
+        '401':
+          description: Token required or invalid (see SENCLAW_AUTH_MODE)
+      summary: Chat send
+      tags:
+      - chats
+      x-handler: chat_send
       x-untyped: true
   /api/chats/{jid}/trajectory:
     delete:
@@ -11572,6 +11721,7 @@ tags:
 - name: bg-tasks
 - name: browser
 - name: browser-agent
+- name: channels
 - name: chat
 - name: chats
 - name: code
@@ -11628,5 +11778,5 @@ tags:
 - name: workspace
 - name: worktrees
 - name: ws
-x-route-count: 414
-x-untyped-operations: 510
+x-route-count: 419
+x-untyped-operations: 516

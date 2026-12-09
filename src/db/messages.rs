@@ -7,7 +7,7 @@ use super::rows::row_to_message;
 
 /// group_messages timestamps come in two formats: RFC3339 (channel adapters,
 /// UTC) and host-local `YYYY-MM-DD HH:MM:SS` (web-sent messages). Parse both.
-fn parse_message_ts_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_message_ts_ms(s: &str) -> Option<i64> {
     if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(d.timestamp_millis());
     }

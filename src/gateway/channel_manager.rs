@@ -40,8 +40,21 @@ impl ChannelManager {
         name: &str,
         credentials_json: &str,
         now: &str,
+        policy: Option<crate::channels::policy::ChannelPolicy>,
     ) -> Result<Channel> {
         let id = db.insert_channel(platform_type, name, credentials_json, now)?;
+        // A Connect device paired from now on gets a level, standard unless the
+        // pairing chose one. Stored before the change fires, so the channel
+        // never connects without it.
+        if platform_type == "app" || platform_type == "senclaw" {
+            use crate::channels::policy::{self, ChannelPolicy, Preset};
+            policy::save(db, id, policy.unwrap_or_else(|| ChannelPolicy::preset(Preset::Standard)))?;
+            // And the main profile, so the phone has someone to talk to the
+            // moment it connects; more can be bound later.
+            if let Ok(Some(main)) = db.get_agent_by_folder("main") {
+                db.insert_binding(None, main.id, id, None, None, now)?;
+            }
+        }
         self.fire_changed();
         db.get_channel(id)?
             .ok_or_else(|| anyhow::anyhow!("Channel {id} not found after insert"))
@@ -78,5 +91,28 @@ impl ChannelManager {
 impl Default for ChannelManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelManager;
+
+    #[test]
+    fn a_paired_connect_channel_starts_bound_to_the_main_profile() {
+        let cfg = crate::config::Config::from_env();
+        let db = crate::db::Db::open_in_memory(&cfg).unwrap();
+        let now = "2026-12-09T00:00:00Z";
+        db.insert_agent("main", "Main", false, None, None, "", None, now).unwrap();
+        let cm = ChannelManager::new();
+
+        let phone = cm.create(&db, "senclaw", "iphone", "{}", now, None).unwrap();
+        let bound = db.list_bindings_for_channel(phone.id).unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].agent.folder, "main");
+
+        // Other platforms bind nothing on their own.
+        let tg = cm.create(&db, "telegram", "bot", "{}", now, None).unwrap();
+        assert!(db.list_bindings_for_channel(tg.id).unwrap().is_empty());
     }
 }

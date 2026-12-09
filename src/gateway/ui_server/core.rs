@@ -19,7 +19,7 @@ use crate::wiki::manager::WikiManager;
 
 use super::chat::{
     chat_form_respond, chat_history, chat_permission_respond, chat_plan_respond,
-    chat_question_respond, chat_states,
+    chat_question_respond, chat_send, chat_states,
 };
 use super::code::code_run;
 use super::code_artifacts::{
@@ -112,6 +112,9 @@ pub trait UiApi: Send + Sync {
     fn submit_user_message(&self, _group: &crate::types::GroupBinding, _text: &str) -> Result<(), String> {
         Err("no agent runtime".into())
     }
+    /// Show a message a REST client sent to everyone displaying its chat
+    /// (`incoming` + the sidebar tick). Default no-op for bare test setups.
+    fn notify_incoming(&self, _msg: crate::types::IncomingMessage) {}
     /// Interrupt whatever `jid`'s agent is doing.
     fn stop_agent(&self, _jid: &str) {}
     /// Pin the working directory of a chat (code sessions do this at creation).
@@ -474,6 +477,13 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         )
         .route("/api/dispatch", get(super::dispatch::dispatch_snapshot))
         .route("/api/pairings", get(super::pairings::pairings_list))
+        .route("/api/channels/policies", get(super::channel_policy::policies_list))
+        .route(
+            "/api/channels/:id/policy",
+            get(super::channel_policy::policy_get).put(super::channel_policy::policy_put),
+        )
+        .route("/api/channels/:id/activity", get(super::channel_policy::activity_list))
+        .route("/api/channels/:id/grant", post(super::channel_policy::grant))
         .route(
             "/api/pairings/approve-code",
             post(super::pairings::pairing_approve_code),
@@ -1030,6 +1040,7 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .route("/api/chat/plan/respond", post(chat_plan_respond))
         // ── Chat sync for relay clients (delta history + agent-state snapshot) ──
         .route("/api/chat/history", get(chat_history))
+        .route("/api/chats/:jid/message", post(chat_send))
         .route("/api/chat/states", get(chat_states))
         // Git worktrees created for isolated agent runs: review and land them.
         .route("/api/worktrees", get(super::worktrees::worktrees_list))

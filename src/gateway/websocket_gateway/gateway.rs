@@ -308,8 +308,11 @@ impl WebSocketGateway {
                 }
             }
         }
-        // Mirror to mobile relay clients for app-channel chats.
-        if group_jid.starts_with("app:") {
+        // Mirror to mobile relay clients: their own `app:` chats, and any other
+        // chat a phone has open (`channels::relay_watch`).
+        if group_jid.starts_with("app:")
+            || !crate::channels::relay_watch::watchers(group_jid).is_empty()
+        {
             let sink = self
                 .app_event_sink
                 .read()

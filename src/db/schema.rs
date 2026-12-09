@@ -90,6 +90,15 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<()> {
         -- instead, the bot answers with `code`, and a human approves it.
         -- `sender_jid`/`sender_name` are kept so the approver sees *who* they
         -- are letting in, not just a chat id.
+        -- What a paired Connect device may do (`channels::policy`). No row
+        -- means a channel paired before policies existed: it keeps full
+        -- access and the UI asks the owner to pick a level.
+        CREATE TABLE IF NOT EXISTS channel_policies (
+          channel_id   INTEGER PRIMARY KEY,
+          policy_json  TEXT NOT NULL,
+          updated_at   TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS channel_pairings (
           id           INTEGER PRIMARY KEY AUTOINCREMENT,
           channel_id   INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,

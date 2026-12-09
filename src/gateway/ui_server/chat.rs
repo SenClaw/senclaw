@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxPath, Query, State},
     http::StatusCode,
     response::Json,
 };
@@ -128,9 +128,13 @@ pub(crate) struct ChatHistoryQuery {
     after_ts: Option<i64>,
     #[serde(default)]
     limit: Option<u32>,
+    /// `1` also returns the chat's tool executions as `role: "tool"` rows.
+    /// Opt-in: an older app reads every row as a user or agent message.
+    #[serde(default)]
+    include_tools: Option<u8>,
 }
 
-/// GET /api/chat/history?jid=…&after_ts=…&limit=…
+/// GET /api/chat/history?jid=…&after_ts=…&limit=…&include_tools=1
 ///
 /// Incremental history for relay clients: returns group messages strictly
 /// newer than `after_ts` (epoch ms), oldest → newest, each row carrying a
@@ -152,24 +156,63 @@ pub(crate) async fn chat_history(
         .get_group_messages_after_ms(&q.jid, after_ms, limit)
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let rows: Vec<serde_json::Value> = messages
+    let mut rows: Vec<(i64, serde_json::Value)> = messages
         .iter()
         .map(|(m, ms)| {
             // Keep mobile protocol explicit: only "user" or "agent" (same
             // mapping as the HISTORY_RESP relay control frames).
             let role = if m.is_bot_reply { "agent" } else { "user" };
-            serde_json::json!({
-                "id":         m.message_id,
-                "sender":     m.sender_name,
-                "content":    m.content,
-                "timestamp":  m.timestamp,
-                "ts":         ms,
-                "isFromMe":   m.is_from_me,
-                "isBotReply": m.is_bot_reply,
-                "role":       role,
-            })
+            (
+                *ms,
+                serde_json::json!({
+                    "id":         m.message_id,
+                    "sender":     m.sender_name,
+                    "content":    m.content,
+                    "timestamp":  m.timestamp,
+                    "ts":         ms,
+                    "isFromMe":   m.is_from_me,
+                    "isBotReply": m.is_bot_reply,
+                    "role":       role,
+                }),
+            )
         })
         .collect();
+
+    if q.include_tools == Some(1) {
+        let tools = db
+            .get_tool_executions_after_ms(&q.jid, after_ms, limit)
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for (t, ms) in tools {
+            // Same shape as the `tool:execution` frame and the WebSocket
+            // `history:load` replay, so the app renders one step either way.
+            let content: serde_json::Value = serde_json::from_str(&t.content_json)
+                .unwrap_or_else(|_| serde_json::Value::String(t.content_json.clone()));
+            rows.push((
+                ms,
+                serde_json::json!({
+                    "id":          format!("tool-{}", t.id),
+                    "role":        "tool",
+                    "timestamp":   t.timestamp,
+                    "ts":          ms,
+                    "agentId":     t.agent_id,
+                    "toolName":    t.tool_name,
+                    "title":       t.title,
+                    "summary":     t.summary,
+                    "description": t.description,
+                    "content":     content,
+                    "ok":          t.ok,
+                }),
+            ));
+        }
+        // One window under one cursor: both lists already hold the newest
+        // `limit` of their kind, so the newest `limit` of the merge is exact.
+        rows.sort_by_key(|(ms, _)| *ms);
+        if rows.len() > limit as usize {
+            rows.drain(..rows.len() - limit as usize);
+        }
+    }
+
+    let rows: Vec<serde_json::Value> = rows.into_iter().map(|(_, v)| v).collect();
     Ok(Json(serde_json::json!({ "jid": q.jid, "messages": rows })))
 }
 
@@ -201,4 +244,71 @@ pub(crate) async fn chat_plan_respond(
     }
     agent_api(&s)?.resolve_plan_exit(&b.group_jid, &b.agent_id, &b.selected);
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChatSendBody {
+    text: String,
+}
+
+/// POST /api/chats/:jid/message — send `text` into a chat as its owner, the
+/// way the web console's composer does: stored, shown to everyone displaying
+/// the chat, then queued to its agent. The reply arrives as that chat's live
+/// events. A phone reaches it only through the relay bridge, which needs
+/// `writeAllChats` for a chat that is not its own.
+pub(crate) async fn chat_send(
+    State(s): State<Arc<UiState>>,
+    AxPath(jid): AxPath<String>,
+    Json(body): Json<ChatSendBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "text is empty".into()));
+    }
+    let db = s
+        .db
+        .as_ref()
+        .ok_or_else(|| AppError(StatusCode::SERVICE_UNAVAILABLE, "db unavailable".into()))?;
+    let gm = s
+        .group_manager
+        .as_ref()
+        .ok_or_else(|| AppError(StatusCode::SERVICE_UNAVAILABLE, "groups unavailable".into()))?;
+    let group = gm
+        .get(db, &jid)
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, format!("chat not found: {jid}")))?;
+    let api = agent_api(&s)?;
+
+    let timestamp = crate::util::local_time::local_iso_string_now();
+    let stored = crate::types::StoredMessage {
+        message_id: format!("relay:{}", uuid::Uuid::new_v4()),
+        chat_jid: jid.clone(),
+        sender_jid: String::new(),
+        sender_name: String::new(),
+        content: text.clone(),
+        timestamp: timestamp.clone(),
+        is_from_me: false,
+        is_bot_reply: false,
+        reply_to_id: None,
+        media_type: None,
+        attachments: None,
+    };
+    db.insert_group_message(&stored, s.config.agent.max_messages_per_group)
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    api.notify_incoming(crate::types::IncomingMessage {
+        id: stored.message_id.clone(),
+        chat_jid: jid.clone(),
+        sender_name: String::new(),
+        sender_jid: String::new(),
+        content: text.clone(),
+        timestamp,
+        is_from_me: false,
+        chat_type: crate::types::ChatType::Private,
+        mentions_bot_username: None,
+        bot_token: None,
+        native_msg_id: None,
+        attachments: Vec::new(),
+    });
+    api.submit_user_message(&group, &text)
+        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": stored.message_id })))
 }

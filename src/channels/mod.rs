@@ -4,6 +4,8 @@ pub mod app;
 pub mod feishu;
 pub mod feishu_ws;
 pub(crate) mod media;
+pub mod policy;
+pub mod relay_watch;
 pub mod telegram;
 pub mod wechat;
 

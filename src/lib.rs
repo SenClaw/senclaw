@@ -857,6 +857,7 @@ async fn send_app_session_list(
     gm: &Arc<gateway::group_manager::GroupManager>,
     cfg: &Arc<config::Config>,
     sender_id: &str,
+    db_channel_id: i64,
 ) {
     use channels::app::CTRL_SESSION_LIST_RESP;
 
@@ -893,6 +894,38 @@ async fn send_app_session_list(
         let bv = b["lastActivity"].as_i64().unwrap_or(0);
         bv.cmp(&av)
     });
+
+    // Every other chat with messages — web and desktop, other phones and
+    // earlier pairings, Telegram — read-only, when the level may read every
+    // chat. An empty one is noise.
+    let policy = channels::policy::load(db, db_channel_id);
+    let names: std::collections::HashMap<String, (String, String)> = gm
+        .list(db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| (g.jid, (g.name, g.folder)))
+        .collect();
+    let mut earlier: Vec<(&String, i64)> = last_activity
+        .iter()
+        .filter(|(jid, _)| channels::policy::is_other_chat_listed(&policy, app.channel_id(), jid))
+        .map(|(jid, ts)| (jid, *ts))
+        .collect();
+    earlier.sort_by(|a, b| b.1.cmp(&a.1));
+    sessions.extend(earlier.into_iter().map(|(jid, ts)| {
+        serde_json::json!({
+            "jid": jid,
+            "name": names.get(jid).map(|n| n.0.clone()).unwrap_or_default(),
+            "folder": names.get(jid).map(|n| n.1.clone()).unwrap_or_default(),
+            "groupType": "chat",
+            "lastActivity": ts,
+            "active": false,
+            "readOnly": true,
+            // Someone else's chat the phone may still send into
+            // (`POST /api/chats/:jid/message`).
+            "writable": channels::policy::may_write_chat(&policy, app.channel_id(), jid),
+            "source": channels::policy::chat_source(jid),
+        })
+    }));
 
     let json = serde_json::to_string(&sessions).unwrap_or_default();
     let _ = app.send_control(CTRL_SESSION_LIST_RESP, json).await;
@@ -1038,12 +1071,55 @@ fn wire_app_channel_controls(
 
     let app_for_cb = Arc::clone(app);
 
+    // A device whose level has no write access to chat reads; it sends nothing.
+    {
+        let db = Arc::clone(&db);
+        app.set_message_gate(Arc::new(move || {
+            channels::policy::load(&db, db_channel_id).access("chat")
+                >= channels::policy::Access::Write
+        }));
+    }
+    let relay_caller = gateway::ui_server::RelayCaller {
+        db_channel_id,
+        relay_channel_id: app.channel_id().to_string(),
+    };
+
     app.set_control_handler(Arc::new(move |sender_id, ctrl_type, metadata| {
         let app = Arc::clone(&app_for_cb);
         let db = Arc::clone(&db);
         let gm = Arc::clone(&gm);
         let cfg = Arc::clone(&cfg);
         let api_bridge = Arc::clone(&api_bridge);
+        let relay_caller = relay_caller.clone();
+
+        // Session frames: listing and reading need read access to chat;
+        // creating, renaming, deleting need write. The REST tunnel checks its
+        // own requests.
+        let needs_write = ctrl_type == CTRL_SESSION_CREATE
+            || ctrl_type == CTRL_SESSION_UPDATE
+            || ctrl_type == CTRL_SESSION_DELETE;
+        if ctrl_type != CTRL_API_REQ {
+            let need = if needs_write {
+                channels::policy::Access::Write
+            } else {
+                channels::policy::Access::Read
+            };
+            if channels::policy::load(&db, db_channel_id).access("chat") < need {
+                let scope = if needs_write { "write:chat" } else { "read:chat" };
+                channels::policy::Activity::record(
+                    db_channel_id,
+                    "CTRL",
+                    &format!("control/{ctrl_type}"),
+                    scope,
+                    false,
+                    0,
+                );
+                tracing::info!(
+                    "[AppChannel] refused control type={ctrl_type} from {sender_id}: needs {scope}"
+                );
+                return;
+            }
+        }
 
         match ctrl_type {
             // ── Agent list ──────────────────────────────────────────────────
@@ -1067,22 +1143,13 @@ fn wire_app_channel_controls(
                         );
                     }
 
-                    // Only agents explicitly bound to this channel in the DB.
-                    let bindings = db.list_bindings_for_channel(db_channel_id).unwrap_or_default();
-                    tracing::info!(
-                        "[AppChannel] list_bindings_for_channel({}): {} result(s)",
-                        db_channel_id, bindings.len()
-                    );
-
-                    let payload: Vec<serde_json::Value> = bindings
-                        .iter()
-                        .map(|bwr| {
-                            serde_json::json!({
-                                "folder":  bwr.agent.folder,
-                                "name":    bwr.agent.name,
-                            })
-                        })
-                        .collect();
+                    // The bound profiles, or all of them for an unbound
+                    // channel whose level may chat.
+                    let payload: Vec<serde_json::Value> =
+                        channels::policy::selectable_agents(&db, db_channel_id)
+                            .into_iter()
+                            .map(|(folder, name)| serde_json::json!({ "folder": folder, "name": name }))
+                            .collect();
                     let json = serde_json::to_string(&payload).unwrap_or_default();
                     tracing::info!(
                         "[AppChannel] AGENT_LIST_RESP → {} ({} agent(s))",
@@ -1100,19 +1167,18 @@ fn wire_app_channel_controls(
                         serde_json::from_str(&metadata).unwrap_or_default();
                     let folder = val["folder"].as_str().unwrap_or("").to_string();
 
-                    // Validate: folder must be bound to this channel.
-                    let bindings = db.list_bindings_for_channel(db_channel_id).unwrap_or_default();
-                    let target = bindings.iter().find(|bwr| bwr.agent.folder == folder);
-
-                    let Some(bwr) = target else {
+                    // Validate: the folder must be one the list offered.
+                    let Some((target_folder, target_name)) =
+                        channels::policy::selectable_agents(&db, db_channel_id)
+                            .into_iter()
+                            .find(|(f, _)| *f == folder)
+                    else {
                         tracing::warn!(
-                            "[AppChannel] AGENT_SELECT: folder '{}' not bound to channel {} (sender={})",
+                            "[AppChannel] AGENT_SELECT: folder '{}' not offered to channel {} (sender={})",
                             folder, db_channel_id, sender_id
                         );
                         return;
                     };
-                    let target_folder = bwr.agent.folder.clone();
-                    let target_name   = bwr.agent.name.clone();
 
                     // Rebind the sender's ACTIVE session group (multi-session);
                     // falls back to the default single-session jid.
@@ -1197,7 +1263,7 @@ fn wire_app_channel_controls(
             // ── Session list ────────────────────────────────────────────────
             t if t == CTRL_SESSION_LIST_REQ => {
                 tokio::spawn(async move {
-                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id).await;
+                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id, db_channel_id).await;
                 });
             }
 
@@ -1210,16 +1276,15 @@ fn wire_app_channel_controls(
                     let name = val["name"].as_str().unwrap_or("New session").to_string();
                     let want_folder = val["folder"].as_str().unwrap_or("").to_string();
 
-                    // Folder must be bound to this channel; else use the first
-                    // bound agent, else a per-device fallback.
-                    let bindings =
-                        db.list_bindings_for_channel(db_channel_id).unwrap_or_default();
-                    let folder = if bindings.iter().any(|b| b.agent.folder == want_folder) {
+                    // Folder must be one the profile list offers; else the
+                    // first offered, else a per-device fallback.
+                    let offered = channels::policy::selectable_agents(&db, db_channel_id);
+                    let folder = if offered.iter().any(|(f, _)| *f == want_folder) {
                         want_folder
                     } else {
-                        bindings
+                        offered
                             .first()
-                            .map(|b| b.agent.folder.clone())
+                            .map(|(f, _)| f.clone())
                             .unwrap_or_else(|| format!("app-{sender_id}"))
                     };
 
@@ -1255,7 +1320,7 @@ fn wire_app_channel_controls(
                     tracing::info!(
                         "[AppChannel] SESSION_CREATE {} for {}", jid, sender_id
                     );
-                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id).await;
+                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id, db_channel_id).await;
                 });
             }
 
@@ -1276,8 +1341,13 @@ fn wire_app_channel_controls(
                     if let Some(n) = val["name"].as_str() {
                         updates.name = Some(n.to_string());
                     }
+                    // Only to a profile the list offers this channel.
                     if let Some(f) = val["folder"].as_str() {
-                        if !f.is_empty() {
+                        if !f.is_empty()
+                            && channels::policy::selectable_agents(&db, db_channel_id)
+                                .iter()
+                                .any(|(o, _)| o == f)
+                        {
                             updates.folder = Some(f.to_string());
                         }
                     }
@@ -1285,7 +1355,7 @@ fn wire_app_channel_controls(
                         gateway::group_manager::ensure_app_group(&db, &gm, &cfg, &jid);
                     }
                     let _ = gm.update(&db, &cfg, &jid, updates);
-                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id).await;
+                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id, db_channel_id).await;
                 });
             }
 
@@ -1309,7 +1379,7 @@ fn wire_app_channel_controls(
                     tracing::info!(
                         "[AppChannel] SESSION_DELETE {} for {}", jid, sender_id
                     );
-                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id).await;
+                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id, db_channel_id).await;
                 });
             }
 
@@ -1337,15 +1407,13 @@ fn wire_app_channel_controls(
                     // never touches the session's own display name.
                     if let Some(folder) = val["folder"].as_str() {
                         if !folder.is_empty() {
-                            let bindings = db
-                                .list_bindings_for_channel(db_channel_id)
-                                .unwrap_or_default();
-                            if let Some(b) =
-                                bindings.iter().find(|b| b.agent.folder == folder)
+                            if channels::policy::selectable_agents(&db, db_channel_id)
+                                .iter()
+                                .any(|(f, _)| f == folder)
                             {
                                 let mut updates =
                                     gateway::group_manager::GroupBindingUpdate::default();
-                                updates.folder = Some(b.agent.folder.clone());
+                                updates.folder = Some(folder.to_string());
                                 let _ = gm.update(&db, &cfg, &jid, updates);
                             }
                         }
@@ -1360,7 +1428,7 @@ fn wire_app_channel_controls(
                     tracing::info!(
                         "[AppChannel] SESSION_SELECT {} for {}", jid, sender_id
                     );
-                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id).await;
+                    send_app_session_list(&app, &db, &gm, &cfg, &sender_id, db_channel_id).await;
                 });
             }
 
@@ -1382,7 +1450,8 @@ fn wire_app_channel_controls(
                         "[AppChannel] API_REQ {} {} (id={}) from {}",
                         req.method, req.path, req.request_id, sender_id
                     );
-                    let resp = gateway::ui_server::dispatch_api(api_bridge.as_ref(), req).await;
+                    let resp =
+                        gateway::ui_server::dispatch_api(api_bridge.as_ref(), req, &relay_caller).await;
                     let json = serde_json::to_string(&resp).unwrap_or_default();
                     tracing::info!(
                         "[AppChannel] API_RESP → {} (id={}, status={}, {} bytes)",
@@ -1497,6 +1566,7 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
 
     // ===== 1. Database =====
     let db = Arc::new(db::Db::open(&cfg).context("open database")?);
+    channels::policy::install_db(Arc::clone(&db));
     tracing::info!("[SenClaw] DB initialized: {}", cfg.paths.db_path.display());
 
     // Tasks an agent left running: list what a crashed predecessor left, watch the rest.
@@ -2679,15 +2749,27 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if topic.is_empty() || topic == "agent:reply" || topic == "incoming" {
+                if topic.is_empty() {
                     return;
                 }
-                let owner = app_chs
-                    .read()
-                    .ok()
-                    .and_then(|list| list.iter().find(|a| a.owns_jid(&chat_jid)).cloned());
-                if let Some(app) = owner {
-                    let meta = serde_json::json!({ "topic": topic, "data": msg }).to_string();
+                let Ok(list) = app_chs.read() else { return };
+                let meta = serde_json::json!({ "topic": topic, "data": msg }).to_string();
+                if let Some(app) = list.iter().find(|a| a.owns_jid(&chat_jid)).cloned() {
+                    // A phone's own chat: replies already ride the encrypted
+                    // chat path.
+                    if topic == "agent:reply" || topic == "incoming" {
+                        return;
+                    }
+                    tokio::spawn(async move {
+                        let _ = app.send_control(CTRL_API_EVENT, meta).await;
+                    });
+                    return;
+                }
+                // Someone else's chat a phone has open: every event, replies
+                // included, since nothing else carries them to the phone.
+                let watchers = channels::relay_watch::watchers(&chat_jid);
+                for app in list.iter().filter(|a| watchers.iter().any(|w| w == a.channel_id())) {
+                    let (app, meta) = (app.clone(), meta.clone());
                     tokio::spawn(async move {
                         let _ = app.send_control(CTRL_API_EVENT, meta).await;
                     });
@@ -3544,6 +3626,10 @@ pub async fn run_daemon(cfg: config::Config) -> Result<()> {
                 let jid = jid.to_string();
                 let cp = cp.clone();
                 tokio::spawn(async move { gw.notify_checkpoint_new(&jid, &cp).await });
+            }
+            fn notify_incoming(&self, msg: types::IncomingMessage) {
+                let gw = Arc::clone(&self.ws_gateway);
+                tokio::spawn(async move { gw.notify_incoming(&msg).await });
             }
             fn broadcast_event(&self, event: serde_json::Value) {
                 // `broadcast_to_admins` is async; UiApi is sync because most

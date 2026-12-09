@@ -12,6 +12,7 @@ pub mod app_auth;
 pub mod auth;
 mod background;
 mod bg_tasks;
+mod channel_policy;
 pub mod bash_sandbox;
 mod chat;
 mod checkpoints;
@@ -75,5 +76,5 @@ mod worktrees;
 
 // Re-exports for external use
 pub use core::{build_router, start_ui_server, AppError, UiApi, UiState};
-pub use relay_bridge::{dispatch as dispatch_api, ApiBridgeState, ApiRequest, ApiResponse};
+pub use relay_bridge::{dispatch as dispatch_api, ApiBridgeState, ApiRequest, ApiResponse, RelayCaller};
 pub use types::AdminPermissionsConfig;
